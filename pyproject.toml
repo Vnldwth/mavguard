@@ -1,0 +1,22 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "mavguard"
+version = "0.1.0"
+description = "MAVLink authority broker for companion computers"
+requires-python = ">=3.10"
+dependencies = [
+    "pymavlink>=2.4.41",
+    "pyserial-asyncio>=0.6",
+    "tomli>=2.0; python_version < '3.11'",
+]
+
+[project.optional-dependencies]
+websocket = ["aiohttp>=3.9"]
+crypto = ["cryptography>=42"]
+dev = ["pytest", "pytest-asyncio", "pytest-timeout"]
+
+[project.scripts]
+mavguard = "mavguard.cli:main"

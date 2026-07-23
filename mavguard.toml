@@ -1,0 +1,39 @@
+[mavguard]
+system_id = 1
+component_id = 191  # MAV_COMP_ID_ONBOARD_COMPUTER
+
+[fc]
+transport = "serial"
+port = "/dev/ttyAMA0"
+baud = 57600
+
+# Use transport = "tcp" for SITL testing:
+# transport = "tcp"
+# host = "127.0.0.1"
+# port = 5762
+
+[clients]
+transports = ["tcp"]
+
+[clients.tcp]
+bind = "0.0.0.0"
+port = 5760
+
+[clients.udp]
+bind = "0.0.0.0"
+port = 14550
+
+[ownership]
+mode = "open"
+disconnect_timeout_s = 5.0
+request_timeout_s = 30.0
+
+[control]
+bind = "0.0.0.0"
+port = 5790
+
+[security]
+tier = "minimal"
+
+[security.token]
+tokens_file = "/etc/mavguard/tokens.json"
