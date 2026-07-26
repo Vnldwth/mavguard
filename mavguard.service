@@ -1,0 +1,25 @@
+[Unit]
+Description=Mavguard MAVLink Authority Broker
+After=network.target
+Wants=network.target
+
+[Service]
+Type=simple
+User=mavguard
+Group=mavguard
+ExecStart=/usr/local/bin/mavguard --config /etc/mavguard/mavguard.toml
+Restart=always
+RestartSec=3
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=mavguard
+
+# Security hardening
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/dev/ttyAMA0 /dev/ttyUSB0
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
