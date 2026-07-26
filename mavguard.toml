@@ -63,3 +63,13 @@ default_role = "observer"         # role for clients not in [roles] lists
 [roles]
 pilots = []                   # client_ids granted pilot role on connect
 payload_ops = []              # client_ids granted payload-op role on connect
+
+[tak]
+enabled = false
+server_host = "192.0.2.103"   # TAK Server
+server_port = 8089
+protocol = "tcp"                # tcp or udp
+callsign = "MAVGUARD-1"
+cot_type = "a-f-A-M-H-Q"       # UAV type
+stale_seconds = 30
+rate_hz = 1.0

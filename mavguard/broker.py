@@ -44,6 +44,8 @@ try:
     HAS_OIDC = True
 except ImportError:
     HAS_OIDC = False
+from mavguard.tak_bridge import TakBridge
+from mavguard.tak_bridge import TakConfig as TakBridgeConfig
 from mavguard.transports.base import ClientTransport, FcTransport
 from mavguard.transports.serial import SerialFcTransport
 from mavguard.transports.tcp import TcpClientTransport, TcpFcTransport
@@ -92,6 +94,18 @@ class Broker:
 
         self._disconnect_timer: asyncio.TimerHandle | None = None
         self._request_timer: asyncio.TimerHandle | None = None
+
+        self._tak = TakBridge(TakBridgeConfig(
+            enabled=config.tak.enabled,
+            server_host=config.tak.server_host,
+            server_port=config.tak.server_port,
+            protocol=config.tak.protocol,
+            callsign=config.tak.callsign,
+            cot_type=config.tak.cot_type,
+            stale_seconds=config.tak.stale_seconds,
+            rate_hz=config.tak.rate_hz,
+            uid=config.tak.uid,
+        ))
 
         self._default_role = _ROLE_MAP.get(
             config.protocol.default_role, Role.OBSERVER
@@ -162,6 +176,7 @@ class Broker:
         )
         await self._control.start()
 
+        await self._tak.start()
         asyncio.create_task(self._heartbeat_loop())
 
         log.info(
@@ -172,6 +187,7 @@ class Broker:
         )
 
     async def stop(self) -> None:
+        await self._tak.stop()
         if self._fc:
             await self._fc.stop()
         for ct in self._client_transports:
@@ -193,6 +209,16 @@ class Broker:
     def _on_fc_data(self, data: bytes) -> None:
         for ct in self._client_transports:
             asyncio.create_task(ct.broadcast(data))
+
+        if self._config.tak.enabled:
+            self._fc_buffer.extend(data)
+            frames = extract_frames(self._fc_buffer)
+            for frame_bytes, msg_id in frames:
+                if frame_bytes[0] == 0xFD:
+                    payload_start = 10
+                else:
+                    payload_start = 6
+                self._tak.update_from_mavlink(msg_id, frame_bytes, payload_start)
 
     # ── Client connection lifecycle ──────────────────────────────────
 

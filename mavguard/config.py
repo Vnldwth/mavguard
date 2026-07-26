@@ -102,6 +102,19 @@ class RoleMappingConfig:
 
 
 @dataclass
+class TakConfig:
+    enabled: bool = False
+    server_host: str = "192.0.2.103"
+    server_port: int = 8089
+    protocol: str = "tcp"
+    callsign: str = "MAVGUARD-1"
+    cot_type: str = "a-f-A-M-H-Q"
+    stale_seconds: int = 30
+    rate_hz: float = 1.0
+    uid: str = ""
+
+
+@dataclass
 class MavguardConfig:
     system_id: int = 1
     component_id: int = 191
@@ -113,6 +126,7 @@ class MavguardConfig:
     notifications: NotificationsConfig = field(default_factory=NotificationsConfig)
     protocol: ProtocolConfig = field(default_factory=ProtocolConfig)
     roles: RoleMappingConfig = field(default_factory=RoleMappingConfig)
+    tak: TakConfig = field(default_factory=TakConfig)
 
 
 def _merge_dataclass(cls, data: dict):
@@ -148,6 +162,7 @@ def load_config(path: Path) -> MavguardConfig:
     notifications_data = raw.get("notifications", {})
     protocol_data = raw.get("protocol", {})
     roles_data = raw.get("roles", {})
+    tak_data = raw.get("tak", {})
 
     fc = FcConfig(**{k: v for k, v in fc_data.items() if k in FcConfig.__dataclass_fields__})
 
@@ -175,6 +190,7 @@ def load_config(path: Path) -> MavguardConfig:
     notifications = NotificationsConfig(**{k: v for k, v in notifications_data.items() if k in NotificationsConfig.__dataclass_fields__})
     protocol = ProtocolConfig(**{k: v for k, v in protocol_data.items() if k in ProtocolConfig.__dataclass_fields__})
     roles = RoleMappingConfig(**{k: v for k, v in roles_data.items() if k in RoleMappingConfig.__dataclass_fields__})
+    tak = TakConfig(**{k: v for k, v in tak_data.items() if k in TakConfig.__dataclass_fields__}) if tak_data else TakConfig()
 
     return MavguardConfig(
         system_id=top.get("system_id", 1),
@@ -187,4 +203,5 @@ def load_config(path: Path) -> MavguardConfig:
         notifications=notifications,
         protocol=protocol,
         roles=roles,
+        tak=tak,
     )
