@@ -1,0 +1,638 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mavguard</title>
+<style>
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
+:root{
+  --bg:#0a0e17;--surface:#111827;--surface2:#1a2332;--border:#1e293b;
+  --text:#e2e8f0;--text2:#94a3b8;--text3:#64748b;
+  --accent:#3b82f6;--accent-dim:#1e3a5f;
+  --green:#22c55e;--green-dim:#052e1c;
+  --red:#ef4444;--red-dim:#2a0c0c;
+  --amber:#f59e0b;--amber-dim:#2a1a04;
+  --purple:#a855f7;
+  --font:-apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif;
+  --mono:'SF Mono',Menlo,Consolas,'Courier New',monospace;
+}
+html,body{height:100%;font-family:var(--font);background:var(--bg);color:var(--text);overflow:hidden}
+
+/* Layout */
+.app{display:grid;grid-template-rows:48px 1fr;grid-template-columns:320px 1fr 300px;height:100vh}
+.header{grid-column:1/-1;background:var(--surface);border-bottom:1px solid var(--border);display:flex;align-items:center;padding:0 16px;gap:16px}
+.telem-panel{grid-row:2;grid-column:1;background:var(--surface);border-right:1px solid var(--border);overflow-y:auto;padding:12px}
+.map-area{grid-row:2;grid-column:2;position:relative;background:#0d1117}
+.control-panel{grid-row:2;grid-column:3;background:var(--surface);border-left:1px solid var(--border);overflow-y:auto;padding:12px}
+
+/* Header */
+.logo{font-weight:700;font-size:16px;letter-spacing:1px;color:var(--accent)}
+.logo span{color:var(--text3);font-weight:400;font-size:12px;margin-left:6px}
+.conn-status{margin-left:auto;display:flex;align-items:center;gap:6px;font-size:12px;color:var(--text2)}
+.conn-dot{width:8px;height:8px;border-radius:50%}
+.conn-dot.on{background:var(--green);box-shadow:0 0 6px var(--green)}
+.conn-dot.off{background:var(--red)}
+
+/* Panels */
+.panel-title{font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:1px;color:var(--text3);margin-bottom:8px;padding-bottom:4px;border-bottom:1px solid var(--border)}
+
+/* Telemetry */
+.telem-grid{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-bottom:12px}
+.telem-card{background:var(--surface2);border:1px solid var(--border);border-radius:6px;padding:8px 10px}
+.telem-label{font-size:10px;color:var(--text3);text-transform:uppercase;letter-spacing:0.5px}
+.telem-value{font-family:var(--mono);font-size:18px;font-weight:600;margin-top:2px;font-variant-numeric:tabular-nums}
+.telem-unit{font-size:11px;color:var(--text3);font-weight:400;margin-left:2px}
+.telem-card.wide{grid-column:1/-1}
+.telem-card.armed .telem-value{color:var(--red)}
+.telem-card.disarmed .telem-value{color:var(--green)}
+
+/* Attitude indicator */
+.attitude-container{width:100%;aspect-ratio:1;max-width:200px;margin:0 auto 12px;position:relative}
+.attitude-ring{width:100%;height:100%;border-radius:50%;border:2px solid var(--border);overflow:hidden;position:relative;background:linear-gradient(180deg,#1e3a5f 0%,#1e3a5f 50%,#3b2a1a 50%,#3b2a1a 100%)}
+.attitude-sky{position:absolute;inset:0;background:linear-gradient(180deg,#2563eb 0%,#60a5fa 100%);transition:transform 0.15s ease}
+.attitude-ground{position:absolute;left:0;right:0;bottom:0;height:50%;background:linear-gradient(180deg,#92400e 0%,#78350f 100%);transition:transform 0.15s ease}
+.attitude-center{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);z-index:5}
+.attitude-center svg{width:80px;height:20px}
+.attitude-marks{position:absolute;inset:0;z-index:4}
+.pitch-line{position:absolute;left:50%;transform:translateX(-50%);height:1px;background:rgba(255,255,255,0.3)}
+
+/* Map */
+.map-canvas{width:100%;height:100%;background:#0d1117}
+.map-overlay{position:absolute;bottom:12px;left:12px;background:rgba(17,24,39,0.9);border:1px solid var(--border);border-radius:6px;padding:8px 12px;font-family:var(--mono);font-size:11px;color:var(--text2);backdrop-filter:blur(8px)}
+
+/* Control panel */
+.ownership-state{background:var(--surface2);border:1px solid var(--border);border-radius:6px;padding:12px;margin-bottom:12px;text-align:center}
+.ownership-status{font-size:20px;font-weight:700;margin-bottom:4px}
+.ownership-status.unowned{color:var(--text3)}
+.ownership-status.owned{color:var(--amber)}
+.ownership-status.mine{color:var(--green)}
+.ownership-owner{font-size:12px;color:var(--text2)}
+
+.ctrl-buttons{display:flex;flex-direction:column;gap:6px;margin-bottom:16px}
+.ctrl-btn{font-family:var(--font);font-size:13px;font-weight:600;padding:10px;border:1px solid var(--border);border-radius:6px;cursor:pointer;transition:all 0.15s;background:var(--surface2);color:var(--text)}
+.ctrl-btn:hover{border-color:var(--accent);color:var(--accent)}
+.ctrl-btn:disabled{opacity:0.3;cursor:not-allowed}
+.ctrl-btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+.ctrl-btn.primary:hover{background:#2563eb}
+.ctrl-btn.danger{border-color:var(--red);color:var(--red)}
+.ctrl-btn.danger:hover{background:var(--red-dim)}
+
+/* Client list */
+.client-list{display:flex;flex-direction:column;gap:4px;margin-bottom:12px}
+.client-row{display:flex;align-items:center;gap:8px;padding:6px 8px;background:var(--surface2);border:1px solid var(--border);border-radius:4px;font-size:12px}
+.client-role{font-family:var(--mono);font-size:10px;padding:1px 5px;border-radius:3px;text-transform:uppercase;letter-spacing:0.5px}
+.client-role.pilot{background:var(--accent-dim);color:var(--accent)}
+.client-role.payload-op{background:rgba(168,85,247,0.15);color:var(--purple)}
+.client-role.observer{background:rgba(100,116,139,0.15);color:var(--text3)}
+.client-name{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.client-owner-badge{font-size:9px;padding:1px 4px;background:var(--amber-dim);color:var(--amber);border-radius:2px;font-weight:600}
+
+/* Event log */
+.event-log{font-family:var(--mono);font-size:11px;max-height:200px;overflow-y:auto;background:var(--bg);border:1px solid var(--border);border-radius:4px;padding:6px}
+.event-line{padding:2px 0;border-bottom:1px solid var(--border);color:var(--text2)}
+.event-line:last-child{border-bottom:none}
+.event-time{color:var(--text3);margin-right:6px}
+.event-line.claim{color:var(--green)}
+.event-line.release{color:var(--amber)}
+.event-line.denied{color:var(--red)}
+.event-line.force{color:var(--red)}
+
+/* Connection form */
+.connect-form{display:flex;flex-direction:column;gap:6px;margin-bottom:12px}
+.connect-form input{font-family:var(--mono);font-size:12px;padding:6px 8px;background:var(--bg);border:1px solid var(--border);border-radius:4px;color:var(--text)}
+.connect-form input:focus{outline:none;border-color:var(--accent)}
+.connect-row{display:flex;gap:6px}
+.connect-row input{flex:1}
+
+/* Responsive */
+@media(max-width:900px){
+  .app{grid-template-columns:1fr;grid-template-rows:48px 300px 1fr auto}
+  .telem-panel{grid-row:3;grid-column:1;border-right:none;border-top:1px solid var(--border)}
+  .map-area{grid-row:2;grid-column:1}
+  .control-panel{grid-row:4;grid-column:1;border-left:none;border-top:1px solid var(--border);max-height:300px}
+}
+</style>
+</head>
+<body>
+<div class="app">
+  <header class="header">
+    <div class="logo">MAVGUARD<span>web ui</span></div>
+    <div class="conn-status">
+      <div class="conn-dot off" id="dot-mav"></div>
+      <span id="label-mav">MAVLink: --</span>
+      <div class="conn-dot off" id="dot-ctrl" style="margin-left:12px"></div>
+      <span id="label-ctrl">Control: --</span>
+    </div>
+  </header>
+
+  <div class="telem-panel">
+    <div class="panel-title">Telemetry</div>
+    <div class="attitude-container">
+      <div class="attitude-ring" id="adi">
+        <div class="attitude-sky" id="adi-horizon"></div>
+        <div class="attitude-center">
+          <svg viewBox="0 0 80 20"><line x1="0" y1="10" x2="30" y2="10" stroke="#f59e0b" stroke-width="2.5"/><circle cx="40" cy="10" r="3" fill="none" stroke="#f59e0b" stroke-width="2"/><line x1="50" y1="10" x2="80" y2="10" stroke="#f59e0b" stroke-width="2.5"/></svg>
+        </div>
+      </div>
+    </div>
+    <div class="telem-grid">
+      <div class="telem-card" id="card-arm">
+        <div class="telem-label">Status</div>
+        <div class="telem-value" id="val-arm">--</div>
+      </div>
+      <div class="telem-card">
+        <div class="telem-label">Mode</div>
+        <div class="telem-value" id="val-mode" style="font-size:14px">--</div>
+      </div>
+      <div class="telem-card">
+        <div class="telem-label">Alt MSL</div>
+        <div class="telem-value"><span id="val-alt-msl">--</span><span class="telem-unit">m</span></div>
+      </div>
+      <div class="telem-card">
+        <div class="telem-label">Alt AGL</div>
+        <div class="telem-value"><span id="val-alt-agl">--</span><span class="telem-unit">m</span></div>
+      </div>
+      <div class="telem-card">
+        <div class="telem-label">Speed</div>
+        <div class="telem-value"><span id="val-speed">--</span><span class="telem-unit">m/s</span></div>
+      </div>
+      <div class="telem-card">
+        <div class="telem-label">Heading</div>
+        <div class="telem-value"><span id="val-hdg">--</span><span class="telem-unit">&deg;</span></div>
+      </div>
+      <div class="telem-card">
+        <div class="telem-label">Battery</div>
+        <div class="telem-value"><span id="val-batt">--</span><span class="telem-unit">%</span></div>
+      </div>
+      <div class="telem-card">
+        <div class="telem-label">Satellites</div>
+        <div class="telem-value" id="val-sats">--</div>
+      </div>
+      <div class="telem-card wide">
+        <div class="telem-label">Position</div>
+        <div class="telem-value" style="font-size:13px" id="val-pos">--</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="map-area">
+    <canvas class="map-canvas" id="map"></canvas>
+    <div class="map-overlay" id="map-info">No position data</div>
+  </div>
+
+  <div class="control-panel">
+    <div class="panel-title">Connection</div>
+    <div class="connect-form">
+      <div class="connect-row">
+        <input type="text" id="in-host" value="localhost" placeholder="Host">
+        <input type="text" id="in-port" value="5780" placeholder="Port" style="max-width:70px">
+      </div>
+      <div class="connect-row">
+        <input type="text" id="in-name" value="WebUI" placeholder="Display name">
+      </div>
+      <button class="ctrl-btn primary" id="btn-connect" onclick="toggleConnection()">Connect</button>
+    </div>
+
+    <div class="panel-title" style="margin-top:8px">Ownership</div>
+    <div class="ownership-state">
+      <div class="ownership-status unowned" id="own-status">UNOWNED</div>
+      <div class="ownership-owner" id="own-detail">No owner</div>
+    </div>
+    <div class="ctrl-buttons">
+      <button class="ctrl-btn primary" id="btn-claim" onclick="sendCtrl('claim')" disabled>Claim Control</button>
+      <button class="ctrl-btn" id="btn-release" onclick="sendCtrl('release')" disabled>Release</button>
+      <button class="ctrl-btn" id="btn-request" onclick="sendCtrl('request')" disabled>Request Transfer</button>
+      <button class="ctrl-btn danger" id="btn-force" onclick="sendCtrl('force_claim',{priority:10})" disabled>Force Claim</button>
+    </div>
+
+    <div class="panel-title">Clients</div>
+    <div class="client-list" id="client-list"></div>
+
+    <div class="panel-title">Events</div>
+    <div class="event-log" id="event-log"></div>
+  </div>
+</div>
+
+<script>
+// MAVLink message IDs
+const HEARTBEAT = 0, SYS_STATUS = 1, GPS_RAW_INT = 24, ATTITUDE = 30,
+      GLOBAL_POSITION_INT = 33, VFR_HUD = 74;
+
+// ArduPilot flight modes (copter)
+const COPTER_MODES = {
+  0:'STABILIZE',1:'ACRO',2:'ALT_HOLD',3:'AUTO',4:'GUIDED',5:'LOITER',
+  6:'RTL',7:'CIRCLE',9:'LAND',11:'DRIFT',13:'SPORT',14:'FLIP',
+  15:'AUTOTUNE',16:'POSHOLD',17:'BRAKE',18:'THROW',19:'AVOID_ADSB',
+  20:'GUIDED_NOGPS',21:'SMART_RTL',22:'FLOWHOLD',23:'FOLLOW',24:'ZIGZAG',
+  25:'SYSTEMID',26:'AUTOROTATE',27:'AUTO_RTL'
+};
+
+let wsMav = null, wsCtrl = null;
+let connected = false;
+let myClientId = null;
+let ownershipState = {status:'unowned', owner:null};
+let trail = [];
+const MAX_TRAIL = 500;
+
+const state = {
+  lat:0, lon:0, alt_msl:0, alt_agl:0, heading:0, speed:0,
+  roll:0, pitch:0, yaw:0, battery:-1, armed:false,
+  flight_mode:'', satellites:0, fix_type:0
+};
+
+// --- Connection ---
+
+function toggleConnection() {
+  if (connected) { disconnect(); return; }
+  const host = document.getElementById('in-host').value;
+  const port = document.getElementById('in-port').value;
+  connect(host, port);
+}
+
+function connect(host, port) {
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  const base = `${proto}://${host}:${port}`;
+
+  wsMav = new WebSocket(`${base}/mavlink`);
+  wsMav.binaryType = 'arraybuffer';
+  wsMav.onopen = () => { setDot('mav', true); logEvent('MAVLink connected'); };
+  wsMav.onclose = () => { setDot('mav', false); logEvent('MAVLink disconnected'); };
+  wsMav.onmessage = e => { if (e.data instanceof ArrayBuffer) parseMavlink(new Uint8Array(e.data)); };
+
+  wsCtrl = new WebSocket(`${base}/control`);
+  wsCtrl.onopen = () => {
+    setDot('ctrl', true);
+    connected = true;
+    document.getElementById('btn-connect').textContent = 'Disconnect';
+    document.getElementById('btn-connect').classList.remove('primary');
+    document.getElementById('btn-connect').classList.add('danger');
+    enableButtons(true);
+    const name = document.getElementById('in-name').value || 'WebUI';
+    myClientId = `webui-${name.toLowerCase().replace(/\s+/g,'-')}-${Date.now()%10000}`;
+    wsCtrl.send(JSON.stringify({op:'identify', client_id: myClientId, name}));
+    wsCtrl.send(JSON.stringify({op:'status'}));
+    logEvent('Control connected');
+  };
+  wsCtrl.onclose = () => {
+    setDot('ctrl', false);
+    connected = false;
+    document.getElementById('btn-connect').textContent = 'Connect';
+    document.getElementById('btn-connect').classList.add('primary');
+    document.getElementById('btn-connect').classList.remove('danger');
+    enableButtons(false);
+    logEvent('Control disconnected');
+  };
+  wsCtrl.onmessage = e => {
+    try { handleControlMsg(JSON.parse(e.data)); } catch(err) {}
+  };
+}
+
+function disconnect() {
+  if (wsMav) wsMav.close();
+  if (wsCtrl) wsCtrl.close();
+  wsMav = wsCtrl = null;
+  connected = false;
+}
+
+function setDot(which, on) {
+  document.getElementById(`dot-${which}`).className = `conn-dot ${on?'on':'off'}`;
+  const label = which === 'mav' ? 'MAVLink' : 'Control';
+  document.getElementById(`label-${which}`).textContent = `${label}: ${on?'OK':'--'}`;
+}
+
+function enableButtons(en) {
+  ['btn-claim','btn-release','btn-request','btn-force'].forEach(id => {
+    document.getElementById(id).disabled = !en;
+  });
+}
+
+function sendCtrl(op, extra) {
+  if (!wsCtrl || wsCtrl.readyState !== 1) return;
+  wsCtrl.send(JSON.stringify({op, ...extra}));
+}
+
+// --- Control message handling ---
+
+function handleControlMsg(msg) {
+  const op = msg.op;
+  if (op === 'ack') {
+    const ref = msg.ref || '?';
+    if (ref === 'identify') {
+      logEvent(`Identified as ${msg.client_id} (${msg.role})`);
+    } else if (ref === 'claim' && msg.result === 'ok') {
+      logEvent('Claimed control', 'claim');
+    } else if (ref === 'claim' && msg.result !== 'ok') {
+      logEvent(`Claim denied: ${msg.reason||''}`, 'denied');
+    } else if (ref === 'release') {
+      logEvent('Released control', 'release');
+    } else if (ref === 'request') {
+      logEvent(msg.result === 'ok' ? 'Transfer requested' : `Request denied: ${msg.reason||''}`, msg.result === 'ok' ? '' : 'denied');
+    } else if (ref === 'force_claim' && msg.result === 'ok') {
+      logEvent('Force claimed', 'force');
+    }
+    if (msg.status !== undefined) {
+      ownershipState = {status: msg.status, owner: msg.owner};
+    }
+    sendCtrl('status');
+  } else if (op === 'notify') {
+    const ev = msg.event || '';
+    if (ev === 'claimed') logEvent(`${msg.owner} claimed control`, 'claim');
+    else if (ev === 'released') logEvent(`${msg.prev_owner} released`, 'release');
+    else if (ev === 'force_claimed') logEvent(`${msg.owner} FORCE claimed (pri=${msg.priority})`, 'force');
+    else if (ev === 'transfer_request') logEvent(`${msg.requester} requesting control`);
+    else if (ev === 'transferred') logEvent(`Transferred to ${msg.owner}`, 'claim');
+    else if (ev === 'denied') logEvent(`Denied: ${msg.reason}`, 'denied');
+    else logEvent(ev);
+    sendCtrl('status');
+  } else if (op === 'status') {
+    ownershipState = {status: msg.status, owner: msg.owner};
+    updateOwnershipUI(msg);
+    updateClientList(msg.clients || {});
+  }
+}
+
+function updateOwnershipUI(msg) {
+  const el = document.getElementById('own-status');
+  const detail = document.getElementById('own-detail');
+  const s = msg.status || 'unowned';
+  const owner = msg.owner;
+  const isMine = owner === myClientId;
+
+  el.className = 'ownership-status ' + (s === 'unowned' ? 'unowned' : isMine ? 'mine' : 'owned');
+  if (s === 'unowned') {
+    el.textContent = 'UNOWNED';
+    detail.textContent = 'No owner';
+  } else {
+    el.textContent = isMine ? 'YOU OWN' : 'OWNED';
+    detail.textContent = owner || '?';
+  }
+}
+
+function updateClientList(clients) {
+  const el = document.getElementById('client-list');
+  if (!clients || Object.keys(clients).length === 0) {
+    el.innerHTML = '<div style="font-size:12px;color:var(--text3);text-align:center;padding:8px">No clients</div>';
+    return;
+  }
+  el.innerHTML = Object.entries(clients).map(([cid, info]) => {
+    const role = typeof info === 'object' ? info.role : 'observer';
+    const name = typeof info === 'object' ? (info.name || cid) : cid;
+    const isOwner = ownershipState.owner === cid;
+    return `<div class="client-row">
+      <span class="client-role ${role}">${role}</span>
+      <span class="client-name">${esc(name)}</span>
+      ${isOwner ? '<span class="client-owner-badge">OWNER</span>' : ''}
+    </div>`;
+  }).join('');
+}
+
+function esc(s) { const d = document.createElement('div'); d.textContent = s; return d.innerHTML; }
+
+// --- Event log ---
+
+function logEvent(text, cls) {
+  const el = document.getElementById('event-log');
+  const now = new Date();
+  const ts = `${String(now.getHours()).padStart(2,'0')}:${String(now.getMinutes()).padStart(2,'0')}:${String(now.getSeconds()).padStart(2,'0')}`;
+  el.innerHTML += `<div class="event-line ${cls||''}"><span class="event-time">${ts}</span>${esc(text)}</div>`;
+  el.scrollTop = el.scrollHeight;
+  while (el.children.length > 100) el.removeChild(el.firstChild);
+}
+
+// --- MAVLink parsing ---
+
+function parseMavlink(buf) {
+  let i = 0;
+  while (i < buf.length) {
+    if (buf[i] === 0xFD) {
+      // MAVLink v2
+      if (i + 10 > buf.length) break;
+      const len = buf[i+1];
+      const frameLen = 12 + len + 2; // header(10) + incompat(1 counted in header) + payload + crc
+      if (i + 10 + len + 2 > buf.length) break;
+      const msgId = buf[i+7] | (buf[i+8] << 8) | (buf[i+9] << 16);
+      processMsg(msgId, buf, i + 10, len);
+      i += 10 + len + 2;
+      // skip signature if present
+      if (buf[i-10-len-2+2] & 0x01) i += 13;
+    } else if (buf[i] === 0xFE) {
+      // MAVLink v1
+      if (i + 6 > buf.length) break;
+      const len = buf[i+1];
+      if (i + 8 + len > buf.length) break;
+      const msgId = buf[i+5];
+      processMsg(msgId, buf, i + 6, len);
+      i += 8 + len;
+    } else {
+      i++;
+    }
+  }
+  updateUI();
+}
+
+function processMsg(msgId, buf, payloadStart, payloadLen) {
+  const dv = new DataView(buf.buffer, buf.byteOffset + payloadStart, payloadLen);
+
+  if (msgId === GLOBAL_POSITION_INT && payloadLen >= 28) {
+    state.lat = dv.getInt32(4, true) / 1e7;
+    state.lon = dv.getInt32(8, true) / 1e7;
+    state.alt_msl = dv.getInt32(12, true) / 1000;
+    state.alt_agl = dv.getInt32(16, true) / 1000;
+    const hdg = dv.getUint16(26, true);
+    if (hdg !== 65535) state.heading = hdg / 100;
+    state.speed = Math.sqrt(
+      Math.pow(dv.getInt16(20, true)/100, 2) +
+      Math.pow(dv.getInt16(22, true)/100, 2)
+    );
+    if (state.lat !== 0 || state.lon !== 0) {
+      trail.push({lat: state.lat, lon: state.lon});
+      if (trail.length > MAX_TRAIL) trail.shift();
+    }
+  }
+  else if (msgId === GPS_RAW_INT && payloadLen >= 30) {
+    state.fix_type = dv.getUint8(8);
+    state.satellites = dv.getUint8(29);
+    if (state.fix_type >= 2 && state.lat === 0) {
+      state.lat = dv.getInt32(9, true) / 1e7;
+      state.lon = dv.getInt32(13, true) / 1e7;
+    }
+  }
+  else if (msgId === ATTITUDE && payloadLen >= 16) {
+    state.roll = dv.getFloat32(4, true) * 180 / Math.PI;
+    state.pitch = dv.getFloat32(8, true) * 180 / Math.PI;
+    state.yaw = dv.getFloat32(12, true) * 180 / Math.PI;
+  }
+  else if (msgId === VFR_HUD && payloadLen >= 20) {
+    state.speed = dv.getFloat32(4, true);
+    state.heading = ((dv.getInt16(8, true) % 360) + 360) % 360;
+  }
+  else if (msgId === SYS_STATUS && payloadLen >= 31) {
+    const batt = dv.getInt8(30);
+    if (batt >= 0) state.battery = batt;
+  }
+  else if (msgId === HEARTBEAT && payloadLen >= 9) {
+    const customMode = dv.getUint32(0, true);
+    const baseMode = dv.getUint8(6);
+    state.armed = !!(baseMode & 0x80);
+    state.flight_mode = COPTER_MODES[customMode] || String(customMode);
+  }
+}
+
+// --- UI update ---
+
+function updateUI() {
+  const armCard = document.getElementById('card-arm');
+  armCard.className = 'telem-card ' + (state.armed ? 'armed' : 'disarmed');
+  document.getElementById('val-arm').textContent = state.armed ? 'ARMED' : 'DISARMED';
+  document.getElementById('val-mode').textContent = state.flight_mode || '--';
+  document.getElementById('val-alt-msl').textContent = state.alt_msl.toFixed(1);
+  document.getElementById('val-alt-agl').textContent = state.alt_agl.toFixed(1);
+  document.getElementById('val-speed').textContent = state.speed.toFixed(1);
+  document.getElementById('val-hdg').textContent = state.heading.toFixed(0);
+  document.getElementById('val-batt').textContent = state.battery >= 0 ? state.battery : '--';
+  document.getElementById('val-sats').textContent = state.satellites;
+
+  if (state.lat !== 0 || state.lon !== 0) {
+    document.getElementById('val-pos').textContent = `${state.lat.toFixed(6)}, ${state.lon.toFixed(6)}`;
+  }
+
+  // ADI
+  const horizon = document.getElementById('adi-horizon');
+  const pitchPx = Math.max(-60, Math.min(60, state.pitch * 2));
+  horizon.style.transform = `rotate(${-state.roll}deg) translateY(${pitchPx}px)`;
+
+  drawMap();
+}
+
+// --- Map (canvas) ---
+
+const mapCanvas = document.getElementById('map');
+const mapCtx = mapCanvas.getContext('2d');
+let mapCenter = null;
+let mapZoom = 17;
+
+function drawMap() {
+  const rect = mapCanvas.parentElement.getBoundingClientRect();
+  mapCanvas.width = rect.width * devicePixelRatio;
+  mapCanvas.height = rect.height * devicePixelRatio;
+  mapCanvas.style.width = rect.width + 'px';
+  mapCanvas.style.height = rect.height + 'px';
+  mapCtx.scale(devicePixelRatio, devicePixelRatio);
+
+  const w = rect.width, h = rect.height;
+
+  // Dark grid background
+  mapCtx.fillStyle = '#0d1117';
+  mapCtx.fillRect(0, 0, w, h);
+
+  if (state.lat === 0 && state.lon === 0) {
+    mapCtx.fillStyle = '#64748b';
+    mapCtx.font = '14px -apple-system, sans-serif';
+    mapCtx.textAlign = 'center';
+    mapCtx.fillText('Waiting for GPS fix...', w/2, h/2);
+    return;
+  }
+
+  mapCenter = {lat: state.lat, lon: state.lon};
+  const scale = 156543.03392 * Math.cos(mapCenter.lat * Math.PI / 180) / Math.pow(2, mapZoom);
+  const mPerPx = scale;
+
+  // Grid lines
+  mapCtx.strokeStyle = '#1e293b';
+  mapCtx.lineWidth = 1;
+  const gridSpacing = 50; // px
+  for (let x = 0; x < w; x += gridSpacing) {
+    mapCtx.beginPath(); mapCtx.moveTo(x, 0); mapCtx.lineTo(x, h); mapCtx.stroke();
+  }
+  for (let y = 0; y < h; y += gridSpacing) {
+    mapCtx.beginPath(); mapCtx.moveTo(0, y); mapCtx.lineTo(w, y); mapCtx.stroke();
+  }
+
+  function toScreen(lat, lon) {
+    const dx = (lon - mapCenter.lon) * 111320 * Math.cos(mapCenter.lat * Math.PI / 180) / mPerPx;
+    const dy = (mapCenter.lat - lat) * 110540 / mPerPx;
+    return {x: w/2 + dx, y: h/2 + dy};
+  }
+
+  // Trail
+  if (trail.length > 1) {
+    mapCtx.strokeStyle = 'rgba(59, 130, 246, 0.5)';
+    mapCtx.lineWidth = 2;
+    mapCtx.beginPath();
+    const p0 = toScreen(trail[0].lat, trail[0].lon);
+    mapCtx.moveTo(p0.x, p0.y);
+    for (let i = 1; i < trail.length; i++) {
+      const p = toScreen(trail[i].lat, trail[i].lon);
+      mapCtx.lineTo(p.x, p.y);
+    }
+    mapCtx.stroke();
+  }
+
+  // Drone icon
+  const dp = toScreen(state.lat, state.lon);
+  mapCtx.save();
+  mapCtx.translate(dp.x, dp.y);
+  mapCtx.rotate(state.heading * Math.PI / 180);
+
+  // Arrow shape
+  mapCtx.fillStyle = state.armed ? '#ef4444' : '#3b82f6';
+  mapCtx.beginPath();
+  mapCtx.moveTo(0, -14);
+  mapCtx.lineTo(8, 10);
+  mapCtx.lineTo(0, 5);
+  mapCtx.lineTo(-8, 10);
+  mapCtx.closePath();
+  mapCtx.fill();
+
+  // Outline
+  mapCtx.strokeStyle = '#fff';
+  mapCtx.lineWidth = 1.5;
+  mapCtx.stroke();
+  mapCtx.restore();
+
+  // Scale bar
+  const scaleBarM = mPerPx * 100;
+  let scaleLabel, scaleLen;
+  if (scaleBarM > 1000) {
+    scaleLabel = `${(scaleBarM/1000).toFixed(1)} km`;
+    scaleLen = 100;
+  } else {
+    const nice = [1,2,5,10,20,50,100,200,500,1000].find(v => v >= scaleBarM) || scaleBarM;
+    scaleLen = nice / mPerPx;
+    scaleLabel = `${Math.round(nice)} m`;
+  }
+
+  mapCtx.strokeStyle = '#94a3b8';
+  mapCtx.lineWidth = 2;
+  mapCtx.beginPath();
+  mapCtx.moveTo(20, h - 20);
+  mapCtx.lineTo(20 + scaleLen, h - 20);
+  mapCtx.stroke();
+  mapCtx.fillStyle = '#94a3b8';
+  mapCtx.font = '11px -apple-system, sans-serif';
+  mapCtx.textAlign = 'left';
+  mapCtx.fillText(scaleLabel, 20, h - 26);
+
+  document.getElementById('map-info').textContent = `${state.lat.toFixed(6)}, ${state.lon.toFixed(6)} | ${state.alt_agl.toFixed(0)}m AGL | ${state.heading.toFixed(0)}°`;
+}
+
+// Map zoom
+mapCanvas.addEventListener('wheel', e => {
+  e.preventDefault();
+  mapZoom = Math.max(10, Math.min(22, mapZoom + (e.deltaY > 0 ? -0.5 : 0.5)));
+  drawMap();
+}, {passive: false});
+
+// Initial draw
+window.addEventListener('resize', drawMap);
+drawMap();
+
+// Auto-connect if served from the same host
+if (location.hostname && location.port) {
+  document.getElementById('in-host').value = location.hostname;
+  document.getElementById('in-port').value = location.port;
+}
+</script>
+</body>
+</html>

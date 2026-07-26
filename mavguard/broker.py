@@ -92,6 +92,7 @@ class Broker:
         self._client_to_ctrl: dict[str, str] = {}
         self._ctrl_to_client: dict[str, str] = {}
 
+        self._ws_transport: WebSocketClientTransport | None = None if not HAS_WEBSOCKET else None
         self._disconnect_timer: asyncio.TimerHandle | None = None
         self._request_timer: asyncio.TimerHandle | None = None
 
@@ -168,6 +169,9 @@ class Broker:
 
         for ct in self._client_transports:
             await ct.start(self._on_client_connect, self._on_client_data, self._on_client_disconnect)
+            if HAS_WEBSOCKET and isinstance(ct, WebSocketClientTransport):
+                ct.set_control_handler(self._on_control_message)
+                self._ws_transport = ct
 
         self._control = ControlServer(
             self._config.control.bind,
@@ -623,11 +627,16 @@ class Broker:
                     asyncio.create_task(
                         self._control.send_to(ctrl_id, {"op": "notify", **action.data})
                     )
-            elif action.type == ActionType.NOTIFY_ALL:
-                if self._control:
+                if ctrl_id and self._ws_transport:
                     asyncio.create_task(
-                        self._control.broadcast({"op": "notify", **action.data})
+                        self._ws_transport.send_control(ctrl_id, {"op": "notify", **action.data})
                     )
+            elif action.type == ActionType.NOTIFY_ALL:
+                notify_msg = {"op": "notify", **action.data}
+                if self._control:
+                    asyncio.create_task(self._control.broadcast(notify_msg))
+                if self._ws_transport:
+                    asyncio.create_task(self._ws_transport.broadcast_control(notify_msg))
                 event = action.data.get("event", "")
                 if event in ("released", "owner_disconnecting"):
                     owner = action.data.get("prev_owner") or action.data.get("owner", "?")

@@ -1,13 +1,16 @@
 """WebSocket client transport for browser-based GCS connections.
 
-Uses aiohttp for the WebSocket server. Binary frames carry raw MAVLink;
-text frames are ignored (control channel uses its own TCP port).
+Uses aiohttp for the WebSocket server. Binary frames on /mavlink carry raw
+MAVLink. Text frames on /control carry JSON control-channel messages
+(ownership ops, status) so browsers can participate without raw TCP.
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+from pathlib import Path
 from typing import Callable
 
 from mavguard.transports.base import ClientTransport
@@ -31,9 +34,11 @@ class WebSocketClientTransport(ClientTransport):
         self._app: web.Application | None = None
         self._runner: web.AppRunner | None = None
         self._clients: dict[str, web.WebSocketResponse] = {}
+        self._control_clients: dict[str, web.WebSocketResponse] = {}
         self._on_connect: Callable | None = None
         self._on_data: Callable | None = None
         self._on_disconnect: Callable | None = None
+        self._on_control_message: Callable | None = None
         self._counter = 0
 
     async def start(
@@ -48,12 +53,22 @@ class WebSocketClientTransport(ClientTransport):
 
         self._app = web.Application()
         self._app.router.add_get("/mavlink", self._handle_ws)
+        self._app.router.add_get("/control", self._handle_control_ws)
+
+        ui_dir = Path(__file__).parent.parent / "ui"
+        if ui_dir.is_dir():
+            self._app.router.add_get("/", self._serve_ui)
+            self._app.router.add_static("/ui", ui_dir)
 
         self._runner = web.AppRunner(self._app)
         await self._runner.setup()
         site = web.TCPSite(self._runner, self._bind, self._port)
         await site.start()
-        log.info("WebSocket client listener on ws://%s:%d/mavlink", self._bind, self._port)
+        log.info("WebSocket listener on ws://%s:%d/mavlink + /control", self._bind, self._port)
+
+    async def _serve_ui(self, request: web.Request) -> web.FileResponse:
+        ui_file = Path(__file__).parent.parent / "ui" / "index.html"
+        return web.FileResponse(ui_file)
 
     async def _handle_ws(self, request: web.Request) -> web.WebSocketResponse:
         ws = web.WebSocketResponse()
@@ -85,6 +100,62 @@ class WebSocketClientTransport(ClientTransport):
                 self._on_disconnect(client_id)
 
         return ws
+
+    def set_control_handler(self, handler: Callable) -> None:
+        self._on_control_message = handler
+
+    async def _handle_control_ws(self, request: web.Request) -> web.WebSocketResponse:
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+
+        self._counter += 1
+        peer = request.remote or "unknown"
+        ctrl_id = f"ws-ctrl-{peer}:{self._counter}"
+        self._control_clients[ctrl_id] = ws
+        log.info("Control WebSocket connected: %s", ctrl_id)
+
+        try:
+            async for msg in ws:
+                if msg.type == web.WSMsgType.TEXT:
+                    try:
+                        data = json.loads(msg.data)
+                    except json.JSONDecodeError:
+                        await ws.send_json({"error": "invalid JSON"})
+                        continue
+                    if self._on_control_message:
+                        response = await self._on_control_message(data, ctrl_id)
+                        if response:
+                            await ws.send_json(response)
+                elif msg.type == web.WSMsgType.ERROR:
+                    break
+        except Exception:
+            log.exception("Control WebSocket %s error", ctrl_id)
+        finally:
+            self._control_clients.pop(ctrl_id, None)
+            log.info("Control WebSocket disconnected: %s", ctrl_id)
+
+        return ws
+
+    async def send_control(self, ctrl_id: str, msg: dict) -> None:
+        ws = self._control_clients.get(ctrl_id)
+        if ws and not ws.closed:
+            try:
+                await ws.send_json(msg)
+            except (ConnectionResetError, RuntimeError):
+                self._control_clients.pop(ctrl_id, None)
+
+    async def broadcast_control(self, msg: dict) -> None:
+        dead = []
+        for cid, ws in self._control_clients.items():
+            if ws.closed:
+                dead.append(cid)
+                continue
+            try:
+                await ws.send_json(msg)
+            except (ConnectionResetError, RuntimeError):
+                dead.append(cid)
+        for cid in dead:
+            self._control_clients.pop(cid, None)
 
     async def send(self, client_id: str, data: bytes) -> None:
         ws = self._clients.get(client_id)
