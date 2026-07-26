@@ -1,17 +1,34 @@
-"""Core broker: routes MAVLink between FC and clients, enforces ownership."""
+"""Core broker: routes MAVLink between FC and clients, enforces two-gate auth.
+
+Gate 1 (Role): static — does the client's role permit this command group?
+Gate 2 (Ownership): dynamic — does the client own the vehicle?
+
+Payload commands bypass Gate 2 when payload_bypass_ownership is enabled.
+"""
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import struct
 import time
 
 from mavguard.client import Client
 from mavguard.config import MavguardConfig
-from mavguard.filtering import is_command
+from mavguard.filtering import (
+    CommandGroup,
+    Role,
+    get_command_group,
+    is_command,
+    role_allows,
+    PAYLOAD_MAV_CMDS,
+)
 from mavguard.mavlink_util import (
+    build_change_operator_control_ack_v2,
     build_command_ack_v2,
+    build_control_status_v2,
     build_heartbeat_v2,
+    build_statustext_v2,
     extract_frames,
     get_component_id,
     get_system_id,
@@ -21,18 +38,36 @@ from mavguard.protocol import ControlServer
 from mavguard.security.base import SecurityPlugin
 from mavguard.security.minimal import MinimalSecurity
 from mavguard.security.token import TokenSecurity
+
+try:
+    from mavguard.security.oidc import OidcSecurity
+    HAS_OIDC = True
+except ImportError:
+    HAS_OIDC = False
 from mavguard.transports.base import ClientTransport, FcTransport
 from mavguard.transports.serial import SerialFcTransport
 from mavguard.transports.tcp import TcpClientTransport, TcpFcTransport
 from mavguard.transports.udp import UdpClientTransport
 
+try:
+    from mavguard.transports.websocket import WebSocketClientTransport
+    HAS_WEBSOCKET = True
+except ImportError:
+    HAS_WEBSOCKET = False
+
 log = logging.getLogger(__name__)
 
-# MAVLink COMMAND_LONG message: command field is at payload offset 28 (uint16)
-# but easier to extract with pymavlink. For COMMAND_ACK denied responses,
-# we need the command ID from COMMAND_LONG/COMMAND_INT.
 COMMAND_LONG_ID = 76
 COMMAND_INT_ID = 75
+CHANGE_OPERATOR_CONTROL_ID = 5
+CHANGE_OPERATOR_CONTROL_ACK_ID = 6
+
+_ROLE_MAP = {
+    "pilot": Role.PILOT,
+    "payload-op": Role.PAYLOAD_OP,
+    "payload_op": Role.PAYLOAD_OP,
+    "observer": Role.OBSERVER,
+}
 
 
 class Broker:
@@ -49,24 +84,37 @@ class Broker:
         self._security: SecurityPlugin = self._build_security(config)
         self._seq = 0
 
-        # Per-client inbound buffers for MAVLink frame assembly
         self._client_buffers: dict[str, bytearray] = {}
-        # FC inbound buffer
         self._fc_buffer = bytearray()
 
-        # Client ID to control channel ID mapping
         self._client_to_ctrl: dict[str, str] = {}
         self._ctrl_to_client: dict[str, str] = {}
 
-        # Timers
         self._disconnect_timer: asyncio.TimerHandle | None = None
         self._request_timer: asyncio.TimerHandle | None = None
 
-        # Stats
+        self._default_role = _ROLE_MAP.get(
+            config.protocol.default_role, Role.OBSERVER
+        )
+        self._pilot_ids: set[str] = set(config.roles.pilots)
+        self._payload_op_ids: set[str] = set(config.roles.payload_ops)
+
         self._commands_forwarded = 0
         self._commands_denied = 0
 
     def _build_security(self, config: MavguardConfig) -> SecurityPlugin:
+        if config.security.tier == "oidc":
+            if not HAS_OIDC:
+                raise RuntimeError("OIDC security requires PyJWT: pip install 'mavguard[oidc]'")
+            oidc_cfg = config.security.oidc
+            return OidcSecurity(
+                issuer=oidc_cfg.issuer,
+                audience=oidc_cfg.audience,
+                pilot_groups=oidc_cfg.pilot_groups,
+                payload_op_groups=oidc_cfg.payload_op_groups,
+                public_key_file=oidc_cfg.public_key_file or None,
+                jwks_cache_ttl=oidc_cfg.jwks_cache_ttl,
+            )
         if config.security.tier == "token":
             return TokenSecurity(config.security.token.tokens_file)
         return MinimalSecurity()
@@ -85,7 +133,18 @@ class Broker:
                 transports.append(TcpClientTransport(clients.tcp.bind, clients.tcp.port))
             elif t == "udp":
                 transports.append(UdpClientTransport(clients.udp.bind, clients.udp.port))
+            elif t == "websocket":
+                if not HAS_WEBSOCKET:
+                    raise RuntimeError("aiohttp required for WebSocket: pip install 'mavguard[websocket]'")
+                transports.append(WebSocketClientTransport(clients.websocket.bind, clients.websocket.port))
         return transports
+
+    def _resolve_role(self, client_id: str) -> Role:
+        if client_id in self._pilot_ids:
+            return Role.PILOT
+        if client_id in self._payload_op_ids:
+            return Role.PAYLOAD_OP
+        return self._default_role
 
     async def start(self) -> None:
         self._fc = self._build_fc_transport()
@@ -132,7 +191,6 @@ class Broker:
     # ── FC data handling ─────────────────────────────────────────────
 
     def _on_fc_data(self, data: bytes) -> None:
-        """Raw bytes arrived from FC — broadcast to all clients."""
         for ct in self._client_transports:
             asyncio.create_task(ct.broadcast(data))
 
@@ -141,10 +199,12 @@ class Broker:
     def _on_client_connect(self, client_id: str, writer) -> None:
         transport_type = client_id.split("-")[0]
         self._clients[client_id] = Client(
-            client_id=client_id, transport_type=transport_type
+            client_id=client_id,
+            transport_type=transport_type,
+            role=self._resolve_role(client_id),
         )
         self._client_buffers[client_id] = bytearray()
-        log.info("Client registered: %s", client_id)
+        log.info("Client registered: %s (role=%s)", client_id, self._clients[client_id].role.value)
 
         result = self._ownership.client_reconnected(client_id)
         self._execute_actions(result)
@@ -162,7 +222,7 @@ class Broker:
         log.info("Client unregistered: %s", client_id)
 
     def _on_client_data(self, client_id: str, data: bytes) -> None:
-        """Raw bytes from a GCS client — parse frames, filter, forward."""
+        """Two-gate authorization for every inbound frame."""
         buf = self._client_buffers.get(client_id)
         if buf is None:
             return
@@ -177,28 +237,106 @@ class Broker:
         client.touch()
 
         for frame_bytes, msg_id in frames:
-            if is_command(msg_id):
-                if self._ownership.check_command(client_id):
-                    self._forward_to_fc(frame_bytes)
-                    self._commands_forwarded += 1
-                else:
-                    self._deny_command(client_id, frame_bytes, msg_id)
-                    self._commands_denied += 1
-            else:
+            if msg_id == CHANGE_OPERATOR_CONTROL_ID:
+                self._handle_change_operator_control(client_id, frame_bytes)
+                continue
+
+            group = self._classify_frame(frame_bytes, msg_id)
+
+            if group == CommandGroup.PASSTHROUGH:
                 self._forward_to_fc(frame_bytes)
+                continue
+
+            # Gate 1: Role check
+            if not role_allows(client.role, group):
+                self._deny_command(client_id, frame_bytes, msg_id, "role")
+                self._commands_denied += 1
+                continue
+
+            # Gate 2: Ownership check (payload bypasses when configured)
+            if group == CommandGroup.PAYLOAD and self._config.protocol.payload_bypass_ownership:
+                self._forward_to_fc(frame_bytes)
+                self._commands_forwarded += 1
+                continue
+
+            if self._ownership.check_command(client_id):
+                self._forward_to_fc(frame_bytes)
+                self._commands_forwarded += 1
+            else:
+                self._deny_command(client_id, frame_bytes, msg_id, "ownership")
+                self._commands_denied += 1
+
+    def _handle_change_operator_control(self, client_id: str, frame_bytes: bytes) -> None:
+        """Handle MAVLink CHANGE_OPERATOR_CONTROL (msg 5).
+
+        Payload: uint8 target_system, uint8 control_request, uint8 version,
+                 char[25] passkey.
+        control_request: 0=release, 1=request control.
+        """
+        if frame_bytes[0] == 0xFD:
+            payload_start = 10
+        else:
+            payload_start = 6
+
+        if payload_start + 3 > len(frame_bytes):
+            return
+
+        gcs_sys = get_system_id(frame_bytes)
+        control_request = frame_bytes[payload_start + 1]
+
+        client = self._clients.get(client_id)
+        if not client:
+            return
+
+        if control_request == 1:
+            if client.role != Role.PILOT:
+                self._send_operator_ack(client_id, gcs_sys, 1, 2)
+                return
+            result = self._ownership.claim(client_id)
+            self._execute_actions(result)
+            if result.allowed:
+                self._send_operator_ack(client_id, gcs_sys, 1, 0)
+                name = client.display_name or client_id
+                self._inject_statustext(f"MAVGUARD: {name} claimed (MAVLink)")
+            else:
+                self._send_operator_ack(client_id, gcs_sys, 1, 2)
+        elif control_request == 0:
+            result = self._ownership.release(client_id)
+            self._execute_actions(result)
+            if result.allowed:
+                self._send_operator_ack(client_id, gcs_sys, 0, 0)
+                name = client.display_name or client_id
+                self._inject_statustext(f"MAVGUARD: {name} released (MAVLink)")
+            else:
+                self._send_operator_ack(client_id, gcs_sys, 0, 3)
+
+    def _send_operator_ack(self, client_id: str, gcs_sys: int, control_request: int, ack: int) -> None:
+        frame = build_change_operator_control_ack_v2(
+            system_id=self._config.system_id,
+            component_id=self._config.component_id,
+            gcs_system_id=gcs_sys,
+            control_request=control_request,
+            ack=ack,
+            seq=self._next_seq(),
+        )
+        self._send_to_client(client_id, frame)
+
+    def _classify_frame(self, frame_bytes: bytes, msg_id: int) -> CommandGroup:
+        mav_cmd = None
+        if msg_id in (COMMAND_LONG_ID, COMMAND_INT_ID):
+            mav_cmd = self._extract_command_field(frame_bytes, msg_id)
+        return get_command_group(msg_id, mav_cmd=mav_cmd)
 
     def _forward_to_fc(self, frame_bytes: bytes) -> None:
         if self._fc:
             asyncio.create_task(self._fc.write(frame_bytes))
 
-    def _deny_command(self, client_id: str, frame_bytes: bytes, msg_id: int) -> None:
-        log.debug("Denied msg_id=%d from %s (not owner)", msg_id, client_id)
+    def _deny_command(self, client_id: str, frame_bytes: bytes, msg_id: int, reason: str) -> None:
+        log.debug("Denied msg_id=%d from %s (%s)", msg_id, client_id, reason)
 
-        # Send COMMAND_ACK(DENIED) for COMMAND_LONG/COMMAND_INT
         if msg_id in (COMMAND_LONG_ID, COMMAND_INT_ID):
             src_sys = get_system_id(frame_bytes)
             src_comp = get_component_id(frame_bytes)
-            # Extract the command field from payload
             cmd = self._extract_command_field(frame_bytes, msg_id)
             ack = build_command_ack_v2(
                 system_id=self._config.system_id,
@@ -212,19 +350,14 @@ class Broker:
             self._send_to_client(client_id, ack)
 
     def _extract_command_field(self, frame_bytes: bytes, msg_id: int) -> int:
-        """Extract the 'command' field from a COMMAND_LONG or COMMAND_INT frame."""
-        import struct
-
         if frame_bytes[0] == 0xFD:  # v2
             payload_start = 10
         else:  # v1
             payload_start = 6
 
         if msg_id == COMMAND_LONG_ID:
-            # COMMAND_LONG: command is uint16 at payload offset 28
             offset = payload_start + 28
         else:
-            # COMMAND_INT: command is uint16 at payload offset 28
             offset = payload_start + 28
 
         if offset + 2 <= len(frame_bytes):
@@ -234,6 +367,24 @@ class Broker:
     def _send_to_client(self, client_id: str, data: bytes) -> None:
         for ct in self._client_transports:
             asyncio.create_task(ct.send(client_id, data))
+
+    def _broadcast_to_clients(self, data: bytes) -> None:
+        for ct in self._client_transports:
+            asyncio.create_task(ct.broadcast(data))
+
+    # ── STATUSTEXT injection ─────────────────────────────────────────
+
+    def _inject_statustext(self, text: str) -> None:
+        if not self._config.notifications.statustext:
+            return
+        frame = build_statustext_v2(
+            system_id=self._config.system_id,
+            component_id=self._config.component_id,
+            severity=self._config.notifications.statustext_severity,
+            text=text,
+            seq=self._next_seq(),
+        )
+        self._broadcast_to_clients(frame)
 
     # ── Control protocol ─────────────────────────────────────────────
 
@@ -256,6 +407,8 @@ class Broker:
             return self._handle_force_claim(msg, ctrl_id)
         elif op == "status":
             return self._handle_status()
+        elif op == "set_role":
+            return self._handle_set_role(msg, ctrl_id)
         else:
             return {"error": f"unknown op: {op}"}
 
@@ -275,13 +428,30 @@ class Broker:
         if client:
             client.has_control_channel = True
             client.display_name = msg.get("name", client_id)
+            if HAS_OIDC and isinstance(self._security, OidcSecurity):
+                client.role = self._security.get_role_for_client(client_id)
+                oidc_name = self._security.get_display_name(client_id)
+                if oidc_name:
+                    client.display_name = oidc_name
+            else:
+                client.role = self._resolve_role(client_id)
 
-        return {"op": "ack", "ref": "identify", "result": "ok", "client_id": client_id}
+        return {
+            "op": "ack",
+            "ref": "identify",
+            "result": "ok",
+            "client_id": client_id,
+            "role": client.role.value if client else self._default_role.value,
+        }
 
     def _handle_claim(self, ctrl_id: str) -> dict:
         client_id = self._ctrl_to_client.get(ctrl_id)
         if not client_id:
             return {"op": "ack", "ref": "claim", "result": "error", "reason": "not identified"}
+
+        client = self._clients.get(client_id)
+        if client and client.role != Role.PILOT:
+            return {"op": "ack", "ref": "claim", "result": "denied", "reason": "only pilots can claim"}
 
         if not self._security.authorize_claim(client_id):
             return {"op": "ack", "ref": "claim", "result": "denied", "reason": "not authorized"}
@@ -289,6 +459,11 @@ class Broker:
         result = self._ownership.claim(client_id)
         self._execute_actions(result)
         state = self._ownership.get_state()
+
+        if result.allowed:
+            name = (client.display_name if client else client_id) or client_id
+            self._inject_statustext(f"MAVGUARD: {name} claimed control")
+
         return {
             "op": "ack",
             "ref": "claim",
@@ -304,6 +479,12 @@ class Broker:
         result = self._ownership.release(client_id)
         self._execute_actions(result)
         state = self._ownership.get_state()
+
+        if result.allowed:
+            client = self._clients.get(client_id)
+            name = (client.display_name if client else client_id) or client_id
+            self._inject_statustext(f"MAVGUARD: {name} released control")
+
         return {"op": "ack", "ref": "release", "result": "ok" if result.allowed else "denied", **state}
 
     def _handle_request(self, ctrl_id: str) -> dict:
@@ -311,8 +492,17 @@ class Broker:
         if not client_id:
             return {"op": "ack", "ref": "request", "result": "error", "reason": "not identified"}
 
+        client = self._clients.get(client_id)
+        if client and client.role != Role.PILOT:
+            return {"op": "ack", "ref": "request", "result": "denied", "reason": "only pilots can request"}
+
         result = self._ownership.request_transfer(client_id)
         self._execute_actions(result)
+
+        if result.allowed:
+            name = (client.display_name if client else client_id) or client_id
+            self._inject_statustext(f"MAVGUARD: {name} requesting control")
+
         return {"op": "ack", "ref": "request", "result": "ok" if result.allowed else "denied"}
 
     def _handle_approve(self, ctrl_id: str) -> dict:
@@ -323,6 +513,10 @@ class Broker:
         result = self._ownership.approve_transfer(client_id)
         self._execute_actions(result)
         state = self._ownership.get_state()
+
+        if result.allowed:
+            self._inject_statustext(f"MAVGUARD: control transferred to {state.get('owner', '?')}")
+
         return {"op": "ack", "ref": "approve", "result": "ok" if result.allowed else "denied", **state}
 
     def _handle_deny(self, ctrl_id: str) -> dict:
@@ -339,10 +533,19 @@ class Broker:
         if not client_id:
             return {"op": "ack", "ref": "force_claim", "result": "error", "reason": "not identified"}
 
+        client = self._clients.get(client_id)
+        if client and client.role != Role.PILOT:
+            return {"op": "ack", "ref": "force_claim", "result": "denied", "reason": "only pilots can claim"}
+
         priority = msg.get("priority", 0)
         result = self._ownership.force_claim(client_id, priority)
         self._execute_actions(result)
         state = self._ownership.get_state()
+
+        if result.allowed:
+            name = (client.display_name if client else client_id) or client_id
+            self._inject_statustext(f"MAVGUARD: {name} FORCE claimed (pri={priority})")
+
         return {
             "op": "ack",
             "ref": "force_claim",
@@ -350,12 +553,33 @@ class Broker:
             **state,
         }
 
+    def _handle_set_role(self, msg: dict, ctrl_id: str) -> dict:
+        target_id = msg.get("target_client_id")
+        new_role_str = msg.get("role", "")
+        if not target_id:
+            return {"op": "ack", "ref": "set_role", "result": "error", "reason": "missing target_client_id"}
+        new_role = _ROLE_MAP.get(new_role_str)
+        if new_role is None:
+            return {"op": "ack", "ref": "set_role", "result": "error", "reason": f"unknown role: {new_role_str}"}
+
+        target = self._clients.get(target_id)
+        if not target:
+            return {"op": "ack", "ref": "set_role", "result": "error", "reason": "client not found"}
+
+        target.role = new_role
+        log.info("Role changed: %s → %s (by %s)", target_id, new_role.value, ctrl_id)
+        return {"op": "ack", "ref": "set_role", "result": "ok", "client_id": target_id, "role": new_role.value}
+
     def _handle_status(self) -> dict:
         state = self._ownership.get_state()
+        client_info = {
+            cid: {"role": c.role.value, "name": c.display_name, "transport": c.transport_type}
+            for cid, c in self._clients.items()
+        }
         return {
             "op": "status",
             **state,
-            "clients": list(self._clients.keys()),
+            "clients": client_info,
             "stats": {
                 "commands_forwarded": self._commands_forwarded,
                 "commands_denied": self._commands_denied,
@@ -378,6 +602,14 @@ class Broker:
                     asyncio.create_task(
                         self._control.broadcast({"op": "notify", **action.data})
                     )
+                event = action.data.get("event", "")
+                if event in ("released", "owner_disconnecting"):
+                    owner = action.data.get("prev_owner") or action.data.get("owner", "?")
+                    if event == "released":
+                        self._inject_statustext(f"MAVGUARD: {owner} released control")
+                    else:
+                        timeout = action.data.get("timeout", 5.0)
+                        self._inject_statustext(f"MAVGUARD: owner disconnecting ({timeout:.0f}s)")
             elif action.type == ActionType.START_DISCONNECT_TIMER:
                 if self._disconnect_timer:
                     self._disconnect_timer.cancel()
@@ -407,6 +639,7 @@ class Broker:
         log.info("Owner disconnect timeout: %s", client_id)
         result = self._ownership.disconnect_timeout_fired(client_id)
         self._execute_actions(result)
+        self._inject_statustext("MAVGUARD: control released (timeout)")
 
     def _on_request_timeout(self) -> None:
         log.info("Transfer request timed out")
@@ -415,7 +648,7 @@ class Broker:
             result = self._ownership.deny_transfer(self._ownership.owner_id or "")
             self._execute_actions(result)
 
-    # ── Heartbeat ────────────────────────────────────────────────────
+    # ── Heartbeat + CONTROL_STATUS broadcast ─────────────────────────
 
     async def _heartbeat_loop(self) -> None:
         try:
@@ -425,9 +658,25 @@ class Broker:
                     self._config.component_id,
                     self._next_seq(),
                 )
-                for ct in self._client_transports:
-                    asyncio.create_task(ct.broadcast(hb))
-                await asyncio.sleep(1.0)
+                self._broadcast_to_clients(hb)
+
+                if self._config.notifications.control_status_hz > 0:
+                    owner_sys = 0
+                    owner_comp = 0
+                    if self._ownership.owner_id:
+                        owner = self._clients.get(self._ownership.owner_id)
+                        if owner:
+                            owner_sys = 1
+                    cs = build_control_status_v2(
+                        system_id=self._config.system_id,
+                        component_id=self._config.component_id,
+                        sysid_in_control=owner_sys,
+                        compid_in_control=owner_comp,
+                        seq=self._next_seq(),
+                    )
+                    self._broadcast_to_clients(cs)
+
+                await asyncio.sleep(1.0 / max(self._config.notifications.control_status_hz, 0.1))
         except asyncio.CancelledError:
             pass
 

@@ -32,8 +32,34 @@ request_timeout_s = 30.0
 bind = "0.0.0.0"
 port = 5790
 
+[clients.websocket]
+bind = "0.0.0.0"
+port = 5780
+
 [security]
 tier = "minimal"
+# tier = "oidc"    # Authentik OIDC (requires pip install 'mavguard[oidc]')
 
 [security.token]
 tokens_file = "/etc/mavguard/tokens.json"
+
+[security.oidc]
+issuer = "https://auth.example.com/application/o/mavguard/"
+audience = "mavguard"
+pilot_groups = ["mavguard-pilots"]
+payload_op_groups = ["mavguard-payload-ops"]
+# public_key_file = "/etc/mavguard/authentik.pem"   # offline mode
+jwks_cache_ttl = 3600
+
+[notifications]
+statustext = true
+statustext_severity = 4       # MAV_SEVERITY_WARNING — triggers QGC voice alerts
+control_status_hz = 1.0       # CONTROL_STATUS broadcast rate (0 = disabled)
+
+[protocol]
+payload_bypass_ownership = true   # payload-op can steer gimbal without owning vehicle
+default_role = "observer"         # role for clients not in [roles] lists
+
+[roles]
+pilots = []                   # client_ids granted pilot role on connect
+payload_ops = []              # client_ids granted payload-op role on connect

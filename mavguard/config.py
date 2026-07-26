@@ -34,10 +34,17 @@ class UdpClientConfig:
 
 
 @dataclass
+class WsClientConfig:
+    bind: str = "0.0.0.0"
+    port: int = 5780
+
+
+@dataclass
 class ClientsConfig:
     transports: list[str] = field(default_factory=lambda: ["tcp"])
     tcp: TcpClientConfig = field(default_factory=TcpClientConfig)
     udp: UdpClientConfig = field(default_factory=UdpClientConfig)
+    websocket: WsClientConfig = field(default_factory=WsClientConfig)
 
 
 @dataclass
@@ -59,9 +66,39 @@ class TokenSecurityConfig:
 
 
 @dataclass
+class OidcSecurityConfig:
+    issuer: str = ""
+    audience: str = "mavguard"
+    pilot_groups: list[str] = field(default_factory=list)
+    payload_op_groups: list[str] = field(default_factory=list)
+    public_key_file: str = ""
+    jwks_cache_ttl: int = 3600
+
+
+@dataclass
 class SecurityConfig:
     tier: str = "minimal"
     token: TokenSecurityConfig = field(default_factory=TokenSecurityConfig)
+    oidc: OidcSecurityConfig = field(default_factory=OidcSecurityConfig)
+
+
+@dataclass
+class NotificationsConfig:
+    statustext: bool = True
+    statustext_severity: int = 4  # MAV_SEVERITY_WARNING — triggers QGC voice
+    control_status_hz: float = 1.0
+
+
+@dataclass
+class ProtocolConfig:
+    payload_bypass_ownership: bool = True
+    default_role: str = "observer"
+
+
+@dataclass
+class RoleMappingConfig:
+    pilots: list[str] = field(default_factory=list)
+    payload_ops: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -73,6 +110,9 @@ class MavguardConfig:
     ownership: OwnershipConfig = field(default_factory=OwnershipConfig)
     control: ControlConfig = field(default_factory=ControlConfig)
     security: SecurityConfig = field(default_factory=SecurityConfig)
+    notifications: NotificationsConfig = field(default_factory=NotificationsConfig)
+    protocol: ProtocolConfig = field(default_factory=ProtocolConfig)
+    roles: RoleMappingConfig = field(default_factory=RoleMappingConfig)
 
 
 def _merge_dataclass(cls, data: dict):
@@ -105,25 +145,36 @@ def load_config(path: Path) -> MavguardConfig:
     ownership_data = raw.get("ownership", {})
     control_data = raw.get("control", {})
     security_data = raw.get("security", {})
+    notifications_data = raw.get("notifications", {})
+    protocol_data = raw.get("protocol", {})
+    roles_data = raw.get("roles", {})
 
     fc = FcConfig(**{k: v for k, v in fc_data.items() if k in FcConfig.__dataclass_fields__})
 
     tcp_data = clients_data.pop("tcp", {})
     udp_data = clients_data.pop("udp", {})
+    ws_data = clients_data.pop("websocket", {})
     clients = ClientsConfig(
         transports=clients_data.get("transports", ["tcp"]),
         tcp=TcpClientConfig(**tcp_data) if tcp_data else TcpClientConfig(),
         udp=UdpClientConfig(**udp_data) if udp_data else UdpClientConfig(),
+        websocket=WsClientConfig(**ws_data) if ws_data else WsClientConfig(),
     )
 
     ownership = OwnershipConfig(**{k: v for k, v in ownership_data.items() if k in OwnershipConfig.__dataclass_fields__})
     control = ControlConfig(**{k: v for k, v in control_data.items() if k in ControlConfig.__dataclass_fields__})
 
     token_data = security_data.pop("token", {})
+    oidc_data = security_data.pop("oidc", {})
     security = SecurityConfig(
         tier=security_data.get("tier", "minimal"),
         token=TokenSecurityConfig(**token_data) if token_data else TokenSecurityConfig(),
+        oidc=OidcSecurityConfig(**{k: v for k, v in oidc_data.items() if k in OidcSecurityConfig.__dataclass_fields__}) if oidc_data else OidcSecurityConfig(),
     )
+
+    notifications = NotificationsConfig(**{k: v for k, v in notifications_data.items() if k in NotificationsConfig.__dataclass_fields__})
+    protocol = ProtocolConfig(**{k: v for k, v in protocol_data.items() if k in ProtocolConfig.__dataclass_fields__})
+    roles = RoleMappingConfig(**{k: v for k, v in roles_data.items() if k in RoleMappingConfig.__dataclass_fields__})
 
     return MavguardConfig(
         system_id=top.get("system_id", 1),
@@ -133,4 +184,7 @@ def load_config(path: Path) -> MavguardConfig:
         ownership=ownership,
         control=control,
         security=security,
+        notifications=notifications,
+        protocol=protocol,
+        roles=roles,
     )

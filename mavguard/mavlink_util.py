@@ -145,6 +145,140 @@ def build_heartbeat_v2(system_id: int, component_id: int, seq: int) -> bytes:
     return msg.pack(mav)
 
 
+def build_statustext_v2(
+    system_id: int,
+    component_id: int,
+    severity: int,
+    text: str,
+    seq: int,
+) -> bytes:
+    """Build a MAVLink v2 STATUSTEXT message (msg_id=253).
+
+    severity: MAV_SEVERITY enum (4=WARNING triggers QGC voice).
+    text: up to 50 chars (MAVLink spec limit); truncated if longer.
+    """
+    from pymavlink.dialects.v20 import common as mavlink2
+
+    mav = mavlink2.MAVLink(None)
+    mav.srcSystem = system_id
+    mav.srcComponent = component_id
+    mav.seq = seq % 256
+    msg = mav.statustext_encode(
+        severity=severity,
+        text=text[:50].encode("ascii", errors="replace"),
+    )
+    return msg.pack(mav)
+
+
+def build_control_status_v2(
+    system_id: int,
+    component_id: int,
+    sysid_in_control: int,
+    compid_in_control: int,
+    seq: int,
+) -> bytes:
+    """Build a CONTROL_STATUS message (msg_id=512, development dialect).
+
+    Since this is a development message not in all pymavlink builds,
+    we construct the raw v2 frame manually.
+
+    Payload (9 bytes):
+      uint8  sysid_in_control
+      uint8  compid_in_control
+      uint8  flags (0)
+      uint8  takeover_allowed (1 = yes)
+      uint32 timeout (0)
+      uint8  num_operators (0)
+    """
+    msg_id = 512
+    payload = struct.pack(
+        "<BBBBI B",
+        sysid_in_control,
+        compid_in_control,
+        0,  # flags
+        1,  # takeover_allowed
+        0,  # timeout
+        0,  # num_operators
+    )
+    return _build_raw_v2_frame(system_id, component_id, msg_id, payload, seq)
+
+
+def _build_raw_v2_frame(
+    system_id: int,
+    component_id: int,
+    msg_id: int,
+    payload: bytes,
+    seq: int,
+) -> bytes:
+    """Assemble a raw MAVLink v2 frame with CRC."""
+    header = struct.pack(
+        "<BBBBBBBHB",
+        MAVLINK_V2_STX,
+        len(payload),
+        0,  # incompat_flags
+        0,  # compat_flags
+        seq % 256,
+        system_id,
+        component_id,
+        msg_id & 0xFFFF,
+        (msg_id >> 16) & 0xFF,
+    )
+    data = header + payload
+    # MAVLink CRC: X.25 over bytes[1:] (skip STX), then seed with CRC_EXTRA
+    crc = _mavlink_crc(data[1:], msg_id)
+    return data + struct.pack("<H", crc)
+
+
+# CRC extras for messages we build raw frames for
+_CRC_EXTRA: dict[int, int] = {
+    512: 100,  # CONTROL_STATUS — from development dialect
+}
+
+
+def _mavlink_crc(data: bytes, msg_id: int) -> int:
+    """X.25 CRC with MAVLink CRC_EXTRA seed."""
+    crc = 0xFFFF
+    for b in data:
+        tmp = b ^ (crc & 0xFF)
+        tmp ^= (tmp << 4) & 0xFF
+        crc = (crc >> 8) ^ (tmp << 8) ^ (tmp << 3) ^ (tmp >> 4)
+        crc &= 0xFFFF
+    # Seed with CRC_EXTRA
+    extra = _CRC_EXTRA.get(msg_id, 0)
+    tmp = extra ^ (crc & 0xFF)
+    tmp ^= (tmp << 4) & 0xFF
+    crc = (crc >> 8) ^ (tmp << 8) ^ (tmp << 3) ^ (tmp >> 4)
+    crc &= 0xFFFF
+    return crc
+
+
+def build_change_operator_control_ack_v2(
+    system_id: int,
+    component_id: int,
+    gcs_system_id: int,
+    control_request: int,
+    ack: int,
+    seq: int,
+) -> bytes:
+    """Build CHANGE_OPERATOR_CONTROL_ACK (msg_id=6).
+
+    ack values: 0=ACK, 1=NACK (wrong passkey), 2=NACK (already under control),
+                3=NACK (not requesting).
+    """
+    from pymavlink.dialects.v20 import common as mavlink2
+
+    mav = mavlink2.MAVLink(None)
+    mav.srcSystem = system_id
+    mav.srcComponent = component_id
+    mav.seq = seq % 256
+    msg = mav.change_operator_control_ack_encode(
+        gcs_system_id=gcs_system_id,
+        control_request=control_request,
+        ack=ack,
+    )
+    return msg.pack(mav)
+
+
 def build_command_ack_v2(
     system_id: int,
     component_id: int,

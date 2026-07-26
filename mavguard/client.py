@@ -3,6 +3,8 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass, field
 
+from mavguard.filtering import Role
+
 
 @dataclass
 class Client:
@@ -15,6 +17,7 @@ class Client:
     has_control_channel: bool = False
     display_name: str | None = None
     dropped_messages: int = 0
+    role: Role = Role.OBSERVER
 
     def touch(self) -> None:
         self.last_seen = time.monotonic()

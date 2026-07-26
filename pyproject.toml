@@ -15,8 +15,10 @@ dependencies = [
 
 [project.optional-dependencies]
 websocket = ["aiohttp>=3.9"]
+oidc = ["PyJWT>=2.8", "cryptography>=42"]
 crypto = ["cryptography>=42"]
 dev = ["pytest", "pytest-asyncio", "pytest-timeout"]
+all = ["aiohttp>=3.9", "PyJWT>=2.8", "cryptography>=42"]
 
 [project.scripts]
 mavguard = "mavguard.cli:main"
