@@ -1,0 +1,106 @@
+"""`mavguard-hub` entry point."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import logging
+import signal
+import sys
+from pathlib import Path
+
+from mavguard.hub.logstore import LogConfig
+from mavguard.hub.server import Hub, HubConfig
+
+if sys.version_info >= (3, 11):
+    import tomllib
+else:
+    try:
+        import tomllib
+    except ModuleNotFoundError:
+        import tomli as tomllib
+
+log = logging.getLogger("mavguard-hub")
+
+
+def load_hub_config(path: Path) -> HubConfig:
+    with open(path, "rb") as f:
+        raw = tomllib.load(f)
+
+    hub_raw = raw.get("hub", {})
+    log_raw = raw.get("log", {})
+
+    known = set(HubConfig.__dataclass_fields__) - {"log"}
+    cfg = HubConfig(**{k: v for k, v in hub_raw.items() if k in known})
+    if log_raw:
+        log_known = set(LogConfig.__dataclass_fields__)
+        cfg.log = LogConfig(**{k: v for k, v in log_raw.items() if k in log_known})
+    return cfg
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        prog="mavguard-hub",
+        description="Connection hub for multiple mavguard brokers")
+    parser.add_argument("--config", default="/etc/mavguard/hub.toml",
+                        help="TOML config file")
+    parser.add_argument("--bind", help="override bind address")
+    parser.add_argument("--port", type=int, help="override listen port")
+    parser.add_argument("--registry", help="override device registry file")
+    parser.add_argument("--log-dir", help="override log directory")
+    parser.add_argument("--no-logging", action="store_true",
+                        help="disable flight logging entirely")
+    parser.add_argument("-v", "--verbose", action="store_true")
+    args = parser.parse_args()
+
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.INFO,
+        format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+        datefmt="%H:%M:%S")
+
+    config_path = Path(args.config)
+    if config_path.is_file():
+        config = load_hub_config(config_path)
+        log.info("Loaded config from %s", config_path)
+    else:
+        config = HubConfig()
+        log.warning("Config %s not found, using defaults", config_path)
+
+    if args.bind:
+        config.bind = args.bind
+    if args.port:
+        config.port = args.port
+    if args.registry:
+        config.registry_file = args.registry
+    if args.log_dir:
+        config.log.directory = args.log_dir
+    if args.no_logging:
+        config.log.enabled = False
+
+    asyncio.run(_run(config))
+
+
+async def _run(config: HubConfig) -> None:
+    hub = Hub(config)
+    stop_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    def _shutdown(name: str) -> None:
+        log.info("Received %s, shutting down", name)
+        stop_event.set()
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, _shutdown, sig.name)
+        except NotImplementedError:  # Windows
+            pass
+
+    await hub.start()
+    try:
+        await stop_event.wait()
+    finally:
+        await hub.stop()
+
+
+if __name__ == "__main__":
+    main()

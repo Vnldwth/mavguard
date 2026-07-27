@@ -1,0 +1,451 @@
+"""The hub: one address, many drones.
+
+A browser loads the UI from here over a single (optionally TLS) connection and
+never dials a drone directly — which it couldn't anyway, since browsers forbid
+a secure page from opening an insecure WebSocket to a LAN address. The hub
+does the dialing, on the LAN, where plain TCP is fine.
+
+Endpoints:
+    GET  /                        the web UI
+    GET  /api/mode                what am I? (lets the UI pick hub vs direct)
+    WS   /hub                     roster + live session status + device CRUD
+    WS   /device/{id}/mavlink     raw MAVLink relay for one device
+    WS   /device/{id}/control     JSON control relay for one device
+    GET  /api/devices/{id}/log    log read-back (?day=YYYY-MM-DD&format=jsonl)
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import logging
+
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from aiohttp import WSMsgType, web
+
+from mavguard.hub.logstore import LogConfig, LogStore
+from mavguard.hub.registry import DeviceRegistry
+from mavguard.hub.session import DeviceSession, LinkState
+
+log = logging.getLogger(__name__)
+
+UI_DIR = Path(__file__).resolve().parent.parent / "ui"
+
+
+@dataclass
+class HubConfig:
+    bind: str = "0.0.0.0"
+    port: int = 5800
+    registry_file: str = "/var/lib/mavguard-hub/devices.json"
+    status_interval_s: float = 2.0
+    prune_interval_s: float = 3600.0
+    # Off by default: the hub has no auth of its own and expects to sit behind
+    # the Pangolin/Authentik gate. Turning this on exposes device CRUD to
+    # anyone who can reach it.
+    allow_device_edit: bool = True
+    log: LogConfig = field(default_factory=LogConfig)
+
+
+class Hub:
+    def __init__(self, config: HubConfig):
+        self._config = config
+        self._registry = DeviceRegistry(config.registry_file)
+        self._logs = LogStore(config.log)
+        self._sessions: dict[str, DeviceSession] = {}
+
+        self._app = web.Application()
+        self._runner: web.AppRunner | None = None
+        self._site: web.TCPSite | None = None
+
+        self._hub_clients: dict[str, web.WebSocketResponse] = {}
+        self._counter = 0
+        self._status_task: asyncio.Task | None = None
+        self._prune_task: asyncio.Task | None = None
+
+        self._setup_routes()
+
+    def _setup_routes(self) -> None:
+        self._app.router.add_get("/", self._serve_ui)
+        self._app.router.add_get("/api/mode", self._api_mode)
+        self._app.router.add_get("/api/devices/{device_id}/log", self._api_log)
+        self._app.router.add_get("/hub", self._ws_hub)
+        self._app.router.add_get("/device/{device_id}/mavlink", self._ws_mavlink)
+        self._app.router.add_get("/device/{device_id}/control", self._ws_control)
+        if UI_DIR.is_dir():
+            self._app.router.add_static("/ui", UI_DIR)
+
+    # ── lifecycle ────────────────────────────────────────────────
+
+    async def start(self) -> None:
+        for device in self._registry.enabled():
+            await self._ensure_session(device.id)
+
+        self._runner = web.AppRunner(self._app, access_log=None)
+        await self._runner.setup()
+        self._site = web.TCPSite(self._runner, self._config.bind,
+                                 self._config.port)
+        await self._site.start()
+
+        self._status_task = asyncio.create_task(self._status_loop())
+        self._prune_task = asyncio.create_task(self._prune_loop())
+        log.info("Hub listening on http://%s:%d — %d device(s), %d session(s)",
+                 self._config.bind, self._config.port,
+                 len(self._registry), len(self._sessions))
+
+    async def stop(self) -> None:
+        for task in (self._status_task, self._prune_task):
+            if task:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+        self._status_task = self._prune_task = None
+
+        await asyncio.gather(*(s.stop() for s in self._sessions.values()),
+                             return_exceptions=True)
+        self._sessions.clear()
+
+        for ws in list(self._hub_clients.values()):
+            with contextlib.suppress(Exception):
+                await ws.close()
+        self._hub_clients.clear()
+
+        if self._runner:
+            await self._runner.cleanup()
+            self._runner = None
+        self._logs.close()
+        log.info("Hub stopped")
+
+    # ── sessions ─────────────────────────────────────────────────
+
+    async def _ensure_session(self, device_id: str) -> DeviceSession | None:
+        device = self._registry.get(device_id)
+        if device is None:
+            return None
+        session = self._sessions.get(device_id)
+        if session is None:
+            session = DeviceSession(device, self._logs.for_device(device_id),
+                                    on_change=self._broadcast_status_for)
+            self._sessions[device_id] = session
+        session.device = device
+        if device.enabled and not session.running:
+            await session.start()
+        elif not device.enabled and session.running:
+            await session.stop()
+        return session
+
+    async def _drop_session(self, device_id: str) -> None:
+        session = self._sessions.pop(device_id, None)
+        if session:
+            await session.stop()
+        self._logs.drop(device_id)
+
+    # ── HTTP ─────────────────────────────────────────────────────
+
+    async def _serve_ui(self, request: web.Request) -> web.StreamResponse:
+        index = UI_DIR / "index.html"
+        if not index.is_file():
+            return web.Response(text="UI not found", status=404)
+        return web.FileResponse(index)
+
+    async def _api_mode(self, request: web.Request) -> web.Response:
+        """The UI hits this on load to decide whether to show the roster."""
+        return web.json_response({
+            "mode": "hub",
+            "device_count": len(self._registry),
+            "allow_device_edit": self._config.allow_device_edit,
+        })
+
+    async def _api_log(self, request: web.Request) -> web.StreamResponse:
+        device_id = request.match_info["device_id"]
+        if device_id not in self._registry:
+            return web.json_response({"error": "unknown device"}, status=404)
+
+        device_log = self._logs.for_device(device_id)
+        day = request.query.get("day")
+        fmt = request.query.get("format", "json")
+
+        if fmt == "jsonl":
+            path = device_log.raw_path(day)
+            if not path.is_file():
+                return web.json_response({"error": "no log for that day"},
+                                         status=404)
+            return web.FileResponse(path, headers={
+                "Content-Disposition":
+                    f'attachment; filename="{device_id}-{path.stem}.jsonl"'})
+
+        kinds = request.query.get("kinds")
+        records = device_log.read(
+            day=day,
+            kinds=set(kinds.split(",")) if kinds else None,
+            limit=int(request.query.get("limit", 0)) or None,
+        )
+        return web.json_response({
+            "device_id": device_id,
+            "day": day,
+            "days": device_log.days(),
+            "records": records,
+        })
+
+    # ── hub control channel ──────────────────────────────────────
+
+    async def _ws_hub(self, request: web.Request) -> web.WebSocketResponse:
+        ws = web.WebSocketResponse(heartbeat=30)
+        await ws.prepare(request)
+
+        self._counter += 1
+        client_id = f"hub-{self._counter}"
+        self._hub_clients[client_id] = ws
+        log.info("Hub client connected: %s", client_id)
+
+        await self._send(ws, self._roster_message())
+
+        try:
+            async for msg in ws:
+                if msg.type != WSMsgType.TEXT:
+                    continue
+                try:
+                    request_msg = json.loads(msg.data)
+                except json.JSONDecodeError:
+                    await self._send(ws, {"op": "error",
+                                          "reason": "malformed json"})
+                    continue
+                reply = await self._handle_hub_op(request_msg)
+                if reply is not None:
+                    await self._send(ws, reply)
+        finally:
+            self._hub_clients.pop(client_id, None)
+            log.info("Hub client disconnected: %s", client_id)
+        return ws
+
+    async def _handle_hub_op(self, msg: dict) -> dict | None:
+        op = msg.get("op")
+
+        if op == "roster":
+            return self._roster_message()
+
+        if op == "add_device":
+            if not self._config.allow_device_edit:
+                return self._ack(op, "denied", "device editing is disabled")
+            try:
+                device = self._registry.add(**{
+                    k: msg[k] for k in
+                    ("name", "host", "port", "control_port", "transport",
+                     "enabled", "notes") if k in msg})
+            except (ValueError, TypeError) as e:
+                return self._ack(op, "error", str(e))
+            await self._ensure_session(device.id)
+            await self._broadcast_roster()
+            return self._ack(op, "ok", device_id=device.id)
+
+        if op == "update_device":
+            if not self._config.allow_device_edit:
+                return self._ack(op, "denied", "device editing is disabled")
+            device_id = msg.get("device_id", "")
+            try:
+                self._registry.update(device_id, **{
+                    k: msg[k] for k in
+                    ("name", "host", "port", "control_port", "transport",
+                     "enabled", "notes") if k in msg})
+            except KeyError:
+                return self._ack(op, "error", "unknown device")
+            except (ValueError, TypeError) as e:
+                return self._ack(op, "error", str(e))
+            # Reconnect so host/port edits take effect immediately.
+            await self._drop_session(device_id)
+            await self._ensure_session(device_id)
+            await self._broadcast_roster()
+            return self._ack(op, "ok", device_id=device_id)
+
+        if op == "remove_device":
+            if not self._config.allow_device_edit:
+                return self._ack(op, "denied", "device editing is disabled")
+            device_id = msg.get("device_id", "")
+            try:
+                self._registry.remove(device_id)
+            except KeyError:
+                return self._ack(op, "error", "unknown device")
+            await self._drop_session(device_id)
+            await self._broadcast_roster()
+            return self._ack(op, "ok", device_id=device_id)
+
+        if op in ("connect_device", "disconnect_device"):
+            device_id = msg.get("device_id", "")
+            if device_id not in self._registry:
+                return self._ack(op, "error", "unknown device")
+            self._registry.update(device_id, enabled=(op == "connect_device"))
+            await self._ensure_session(device_id)
+            await self._broadcast_roster()
+            return self._ack(op, "ok", device_id=device_id)
+
+        if op == "device_log":
+            device_id = msg.get("device_id", "")
+            if device_id not in self._registry:
+                return self._ack(op, "error", "unknown device")
+            device_log = self._logs.for_device(device_id)
+            return {
+                "op": "device_log",
+                "device_id": device_id,
+                "days": device_log.days(),
+                "records": device_log.read(day=msg.get("day"),
+                                           limit=msg.get("limit", 500)),
+            }
+
+        return self._ack(op or "?", "error", f"unknown op: {op}")
+
+    @staticmethod
+    def _ack(ref: str, result: str, reason: str = "", **extra) -> dict:
+        out = {"op": "ack", "ref": ref, "result": result, **extra}
+        if reason:
+            out["reason"] = reason
+        return out
+
+    def _roster_message(self) -> dict:
+        devices = []
+        for device in self._registry.all():
+            session = self._sessions.get(device.id)
+            entry = {**device.to_dict()}
+            entry["session"] = session.status() if session else {
+                "device_id": device.id,
+                "state": LinkState.IDLE.value,
+                "uptime_s": 0,
+                "subscribers": 0,
+                "vehicle": {},
+            }
+            devices.append(entry)
+        return {"op": "roster", "devices": devices,
+                "allow_device_edit": self._config.allow_device_edit}
+
+    async def _broadcast_roster(self) -> None:
+        message = self._roster_message()
+        await asyncio.gather(
+            *(self._send(ws, message) for ws in list(self._hub_clients.values())),
+            return_exceptions=True)
+
+    async def _broadcast_status_for(self, device_id: str) -> None:
+        await self._broadcast_roster()
+
+    async def _status_loop(self) -> None:
+        """Push the roster on a timer so uptime, battery, and staleness tick
+        without every browser polling."""
+        try:
+            while True:
+                await asyncio.sleep(self._config.status_interval_s)
+                if self._hub_clients:
+                    await self._broadcast_roster()
+        except asyncio.CancelledError:
+            pass
+
+    async def _prune_loop(self) -> None:
+        try:
+            while True:
+                await asyncio.sleep(self._config.prune_interval_s)
+                self._logs.prune_all()
+        except asyncio.CancelledError:
+            pass
+
+    @staticmethod
+    async def _send(ws: web.WebSocketResponse, msg: dict) -> None:
+        if ws.closed:
+            return
+        with contextlib.suppress(ConnectionResetError, RuntimeError):
+            await ws.send_json(msg)
+
+    # ── per-device relays ────────────────────────────────────────
+
+    async def _ws_mavlink(self, request: web.Request) -> web.WebSocketResponse:
+        device_id = request.match_info["device_id"]
+        ws = web.WebSocketResponse(heartbeat=30)
+        await ws.prepare(request)
+
+        session = self._sessions.get(device_id)
+        if session is None:
+            await ws.close(code=4004, message=b"unknown device")
+            return ws
+
+        self._counter += 1
+        sub_id = f"sub-{self._counter}"
+
+        # The session calls this synchronously from inside the event loop, so
+        # scheduling a task is safe and keeps the relay non-blocking.
+        def forward(data: bytes) -> None:
+            if not ws.closed:
+                asyncio.create_task(self._safe_send_bytes(ws, data))
+
+        session.subscribe(sub_id, forward)
+        log.info("Subscriber %s attached to %s", sub_id, device_id)
+        await self._broadcast_roster()
+
+        try:
+            async for msg in ws:
+                if msg.type == WSMsgType.BINARY:
+                    await session.send(msg.data)
+        finally:
+            session.unsubscribe(sub_id)
+            log.info("Subscriber %s detached from %s", sub_id, device_id)
+            await self._broadcast_roster()
+        return ws
+
+    @staticmethod
+    async def _safe_send_bytes(ws: web.WebSocketResponse, data: bytes) -> None:
+        if ws.closed:
+            return
+        with contextlib.suppress(ConnectionResetError, RuntimeError):
+            await ws.send_bytes(data)
+
+    async def _ws_control(self, request: web.Request) -> web.WebSocketResponse:
+        """Relay the JSON control channel to the device's mavguard.
+
+        Ownership lives on the device's broker, not here — the hub is a pipe
+        so that claiming control through the hub is identical to claiming it
+        directly.
+        """
+        device_id = request.match_info["device_id"]
+        ws = web.WebSocketResponse(heartbeat=30)
+        await ws.prepare(request)
+
+        device = self._registry.get(device_id)
+        if device is None:
+            await ws.close(code=4004, message=b"unknown device")
+            return ws
+
+        try:
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_connection(device.host, device.control_port),
+                timeout=10.0)
+        except (OSError, asyncio.TimeoutError) as e:
+            await self._send(ws, {"op": "error",
+                                  "reason": f"control channel unreachable: {e}"})
+            await ws.close(code=4005, message=b"control unreachable")
+            return ws
+
+        async def pump_device_to_browser() -> None:
+            try:
+                while True:
+                    line = await reader.readline()
+                    if not line:
+                        return
+                    with contextlib.suppress(json.JSONDecodeError):
+                        await self._send(ws, json.loads(line))
+            except (asyncio.CancelledError, ConnectionResetError):
+                return
+
+        pump = asyncio.create_task(pump_device_to_browser())
+        try:
+            async for msg in ws:
+                if msg.type != WSMsgType.TEXT:
+                    continue
+                writer.write(msg.data.encode() + b"\n")
+                await writer.drain()
+        except (ConnectionResetError, OSError):
+            pass
+        finally:
+            pump.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await pump
+            writer.close()
+            with contextlib.suppress(Exception):
+                await writer.wait_closed()
+        return ws

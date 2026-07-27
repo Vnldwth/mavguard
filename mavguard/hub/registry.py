@@ -1,0 +1,183 @@
+"""The roster of devices the hub knows about.
+
+Persisted as a single JSON file so it survives a hub restart and is trivially
+inspectable and hand-editable when something goes wrong in the field.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import tempfile
+import time
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+log = logging.getLogger(__name__)
+
+VALID_TRANSPORTS = ("tcp", "websocket")
+_SLUG_RE = re.compile(r"[^a-z0-9]+")
+
+
+def slugify(name: str) -> str:
+    slug = _SLUG_RE.sub("-", name.strip().lower()).strip("-")
+    return slug or "device"
+
+
+@dataclass
+class Device:
+    """One remote mavguard the hub can hold a session with."""
+
+    id: str
+    name: str
+    host: str
+    port: int = 5760
+    control_port: int = 5790
+    transport: str = "tcp"
+    # Whether the hub maintains a persistent session. A disabled device stays
+    # in the roster but the hub won't dial it — useful for a bench rig that's
+    # powered down without losing its entry.
+    enabled: bool = True
+    notes: str = ""
+    created_at: float = field(default_factory=time.time)
+    updated_at: float = field(default_factory=time.time)
+
+    def validate(self) -> None:
+        if not self.name.strip():
+            raise ValueError("name is required")
+        if not self.host.strip():
+            raise ValueError("host is required")
+        if self.transport not in VALID_TRANSPORTS:
+            raise ValueError(
+                f"transport must be one of {', '.join(VALID_TRANSPORTS)}")
+        for label, p in (("port", self.port), ("control_port", self.control_port)):
+            if not isinstance(p, int) or not (1 <= p <= 65535):
+                raise ValueError(f"{label} must be 1-65535")
+
+    def endpoint(self) -> str:
+        if self.transport == "websocket":
+            return f"ws://{self.host}:{self.port}"
+        return f"tcp://{self.host}:{self.port}"
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+class DeviceRegistry:
+    """CRUD over the device roster, backed by an atomically-rewritten file."""
+
+    def __init__(self, path: str | Path):
+        self._path = Path(path)
+        self._devices: dict[str, Device] = {}
+        self.load()
+
+    # ── persistence ──────────────────────────────────────────────
+
+    def load(self) -> None:
+        if not self._path.exists():
+            log.info("No device registry at %s — starting empty", self._path)
+            return
+        try:
+            raw = json.loads(self._path.read_text())
+        except (json.JSONDecodeError, OSError) as e:
+            # A corrupt roster must not take the hub down; it's recoverable by
+            # hand and the hub is still useful with the devices it can read.
+            log.error("Device registry at %s is unreadable (%s) — starting empty",
+                      self._path, e)
+            return
+
+        for entry in raw.get("devices", []):
+            try:
+                known = {f for f in Device.__dataclass_fields__}
+                dev = Device(**{k: v for k, v in entry.items() if k in known})
+                dev.validate()
+                self._devices[dev.id] = dev
+            except (TypeError, ValueError) as e:
+                log.error("Skipping malformed device entry %r: %s", entry, e)
+        log.info("Loaded %d device(s) from %s", len(self._devices), self._path)
+
+    def save(self) -> None:
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {"version": 1,
+                   "devices": [d.to_dict() for d in self._devices.values()]}
+        # Write-then-rename so a crash mid-write can't truncate the roster.
+        fd, tmp = tempfile.mkstemp(dir=str(self._path.parent),
+                                   prefix=".registry-", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w") as f:
+                json.dump(payload, f, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, self._path)
+        except BaseException:
+            Path(tmp).unlink(missing_ok=True)
+            raise
+
+    # ── queries ──────────────────────────────────────────────────
+
+    def all(self) -> list[Device]:
+        return sorted(self._devices.values(), key=lambda d: d.name.lower())
+
+    def get(self, device_id: str) -> Device | None:
+        return self._devices.get(device_id)
+
+    def enabled(self) -> list[Device]:
+        return [d for d in self.all() if d.enabled]
+
+    def __len__(self) -> int:
+        return len(self._devices)
+
+    def __contains__(self, device_id: object) -> bool:
+        return device_id in self._devices
+
+    # ── mutations ────────────────────────────────────────────────
+
+    def add(self, **kwargs) -> Device:
+        name = kwargs.get("name", "")
+        device_id = kwargs.pop("id", None) or self._unique_id(slugify(name))
+        if device_id in self._devices:
+            raise ValueError(f"device id already exists: {device_id}")
+
+        known = {f for f in Device.__dataclass_fields__}
+        dev = Device(id=device_id, **{k: v for k, v in kwargs.items()
+                                      if k in known and k != "id"})
+        dev.validate()
+        self._devices[dev.id] = dev
+        self.save()
+        log.info("Added device %s (%s)", dev.id, dev.endpoint())
+        return dev
+
+    def update(self, device_id: str, **kwargs) -> Device:
+        dev = self._devices.get(device_id)
+        if dev is None:
+            raise KeyError(device_id)
+
+        mutable = {f for f in Device.__dataclass_fields__} - {
+            "id", "created_at", "updated_at"}
+        for k, v in kwargs.items():
+            if k in mutable:
+                setattr(dev, k, v)
+        dev.validate()
+        dev.updated_at = time.time()
+        self.save()
+        log.info("Updated device %s", device_id)
+        return dev
+
+    def remove(self, device_id: str) -> Device:
+        dev = self._devices.pop(device_id, None)
+        if dev is None:
+            raise KeyError(device_id)
+        self.save()
+        log.info("Removed device %s", device_id)
+        return dev
+
+    def _unique_id(self, base: str) -> str:
+        if base not in self._devices:
+            return base
+        for n in range(2, 1000):
+            candidate = f"{base}-{n}"
+            if candidate not in self._devices:
+                return candidate
+        raise ValueError(f"cannot allocate an id for {base!r}")

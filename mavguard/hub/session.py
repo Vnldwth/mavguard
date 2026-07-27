@@ -1,0 +1,234 @@
+"""One long-lived connection to one remote mavguard.
+
+The session owns the link, not the browser. It dials out, reconnects with
+backoff when the link drops, decodes telemetry as it relays, and writes the
+log — all whether or not anyone is watching. That's the whole point: a bench
+test running overnight keeps running when you close the laptop.
+
+Browsers attach and detach as subscribers. Zero subscribers changes nothing.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+import time
+from enum import Enum
+from typing import Awaitable, Callable
+
+from mavguard.hub.logstore import DeviceLog
+from mavguard.hub.registry import Device
+from mavguard.hub.telemetry import TelemetryDecoder
+from mavguard.mavlink_util import extract_frames
+
+log = logging.getLogger(__name__)
+
+# Backoff schedule for a dropped link. A radio link on a bench flaps; retrying
+# hard for the first few seconds catches the common case, then we back off so
+# a genuinely powered-down rig doesn't generate a connection storm.
+BACKOFF_SCHEDULE = (1, 2, 5, 10, 20, 30, 60)
+
+
+class LinkState(str, Enum):
+    IDLE = "idle"              # device disabled — hub isn't dialing
+    CONNECTING = "connecting"
+    CONNECTED = "connected"
+    RECONNECTING = "reconnecting"
+    ERROR = "error"
+
+
+class DeviceSession:
+    """Holds the link to one device and fans its stream out to subscribers."""
+
+    def __init__(self, device: Device, device_log: DeviceLog,
+                 on_change: Callable[[str], Awaitable[None]] | None = None):
+        self.device = device
+        self._log = device_log
+        self._on_change = on_change
+
+        self.state = LinkState.IDLE
+        self.connected_since: float | None = None
+        self.last_error: str = ""
+        self.last_rx: float | None = None
+        self.reconnects = 0
+        self.bytes_rx = 0
+        self.bytes_tx = 0
+
+        self.decoder = TelemetryDecoder()
+
+        self._reader: asyncio.StreamReader | None = None
+        self._writer: asyncio.StreamWriter | None = None
+        self._task: asyncio.Task | None = None
+        self._buffer = bytearray()
+        self._running = False
+
+        # Browser subscribers: each is a callback taking raw MAVLink bytes.
+        self._subscribers: dict[str, Callable[[bytes], None]] = {}
+
+    # ── lifecycle ────────────────────────────────────────────────
+
+    @property
+    def running(self) -> bool:
+        return self._running
+
+    async def start(self) -> None:
+        if self._running:
+            return
+        self._running = True
+        self._task = asyncio.create_task(self._connect_loop())
+
+    async def stop(self) -> None:
+        self._running = False
+        if self._task:
+            self._task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._task
+            self._task = None
+        await self._close_link()
+        if self.state != LinkState.IDLE:
+            self._log.write_event("link_down", {"reason": "session stopped"})
+        self._set_state(LinkState.IDLE)
+        self._log.close()
+
+    async def _close_link(self) -> None:
+        if self._writer:
+            self._writer.close()
+            with contextlib.suppress(Exception):
+                await self._writer.wait_closed()
+        self._reader = self._writer = None
+        self._buffer.clear()
+
+    # ── connection loop ──────────────────────────────────────────
+
+    async def _connect_loop(self) -> None:
+        attempt = 0
+        while self._running:
+            self._set_state(LinkState.CONNECTING if attempt == 0
+                            else LinkState.RECONNECTING)
+            try:
+                self._reader, self._writer = await asyncio.wait_for(
+                    asyncio.open_connection(self.device.host, self.device.port),
+                    timeout=10.0,
+                )
+            except (OSError, asyncio.TimeoutError) as e:
+                self.last_error = str(e) or type(e).__name__
+                self._set_state(LinkState.ERROR)
+                if attempt == 0:
+                    self._log.write_event("link_error", {"error": self.last_error})
+                delay = BACKOFF_SCHEDULE[min(attempt, len(BACKOFF_SCHEDULE) - 1)]
+                attempt += 1
+                try:
+                    await asyncio.sleep(delay)
+                except asyncio.CancelledError:
+                    return
+                continue
+            except asyncio.CancelledError:
+                return
+
+            if attempt > 0:
+                self.reconnects += 1
+            attempt = 0
+            self.connected_since = time.time()
+            self.last_error = ""
+            self._set_state(LinkState.CONNECTED)
+            self._log.write_event("link_up", {"endpoint": self.device.endpoint(),
+                                              "reconnect": self.reconnects})
+            log.info("Session %s connected to %s", self.device.id,
+                     self.device.endpoint())
+
+            try:
+                await self._read_loop()
+            except asyncio.CancelledError:
+                return
+            except Exception as e:  # noqa: BLE001 — never kill the loop
+                self.last_error = str(e)
+                log.exception("Session %s read error", self.device.id)
+
+            await self._close_link()
+            self.connected_since = None
+            if self._running:
+                self._log.write_event("link_down", {"reason": self.last_error or "eof"})
+
+    async def _read_loop(self) -> None:
+        assert self._reader is not None
+        while self._running:
+            data = await self._reader.read(4096)
+            if not data:
+                self.last_error = "connection closed by peer"
+                return
+            self._ingest(data)
+
+    def _ingest(self, data: bytes) -> None:
+        self.bytes_rx += len(data)
+        self.last_rx = time.time()
+
+        # Relay raw, exactly as received — v2 signatures must survive.
+        for cb in list(self._subscribers.values()):
+            try:
+                cb(data)
+            except Exception:  # noqa: BLE001 — a bad subscriber isn't fatal
+                log.debug("Subscriber error on %s", self.device.id, exc_info=True)
+
+        self._buffer.extend(data)
+        now = self.last_rx
+        for frame, msg_id in extract_frames(self._buffer):
+            for event in self.decoder.feed(frame, msg_id, now):
+                kind = event.pop("event")
+                self._log.write_event(kind, event, now)
+        self._log.maybe_snapshot(self.decoder.state.summary(), now)
+
+    # ── outbound (browser → device) ──────────────────────────────
+
+    async def send(self, data: bytes) -> bool:
+        if not self._writer or self._writer.is_closing():
+            return False
+        try:
+            self._writer.write(data)
+            await self._writer.drain()
+            self.bytes_tx += len(data)
+            return True
+        except (ConnectionResetError, BrokenPipeError, OSError):
+            return False
+
+    # ── subscribers ──────────────────────────────────────────────
+
+    def subscribe(self, sub_id: str, callback: Callable[[bytes], None]) -> None:
+        self._subscribers[sub_id] = callback
+
+    def unsubscribe(self, sub_id: str) -> None:
+        self._subscribers.pop(sub_id, None)
+
+    @property
+    def subscriber_count(self) -> int:
+        return len(self._subscribers)
+
+    # ── status ───────────────────────────────────────────────────
+
+    def _set_state(self, state: LinkState) -> None:
+        if state == self.state:
+            return
+        self.state = state
+        if self._on_change:
+            with contextlib.suppress(RuntimeError):
+                asyncio.create_task(self._on_change(self.device.id))
+
+    def status(self) -> dict:
+        now = time.time()
+        return {
+            "device_id": self.device.id,
+            "name": self.device.name,
+            "endpoint": self.device.endpoint(),
+            "enabled": self.device.enabled,
+            "state": self.state.value,
+            "connected_since": self.connected_since,
+            "uptime_s": (now - self.connected_since) if self.connected_since else 0,
+            "last_error": self.last_error,
+            "last_rx": self.last_rx,
+            "stale_s": (now - self.last_rx) if self.last_rx else None,
+            "reconnects": self.reconnects,
+            "bytes_rx": self.bytes_rx,
+            "bytes_tx": self.bytes_tx,
+            "subscribers": self.subscriber_count,
+            "vehicle": self.decoder.state.summary(),
+        }

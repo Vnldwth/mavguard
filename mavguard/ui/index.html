@@ -105,6 +105,44 @@ html,body{height:100%;font-family:var(--font);background:var(--bg);color:var(--t
 .connect-row{display:flex;gap:6px}
 .connect-row input{flex:1}
 
+/* Device roster (hub mode) */
+.panel-title{display:flex;align-items:center;gap:8px}
+.mini-btn{margin-left:auto;font-family:var(--font);font-size:10px;font-weight:600;padding:2px 7px;background:var(--surface2);border:1px solid var(--border);border-radius:3px;color:var(--text2);cursor:pointer;text-transform:none;letter-spacing:0}
+.mini-btn:hover{border-color:var(--accent);color:var(--accent)}
+.device-list{display:flex;flex-direction:column;gap:5px;margin-bottom:12px}
+.device{background:var(--surface2);border:1px solid var(--border);border-left:3px solid var(--text3);border-radius:5px;padding:8px 10px;cursor:pointer;transition:border-color 0.15s,background 0.15s}
+.device:hover{background:#1f2937}
+.device.selected{border-color:var(--accent);border-left-color:var(--accent);background:#16203050}
+.device.connected{border-left-color:var(--green)}
+.device.connecting,.device.reconnecting{border-left-color:var(--amber)}
+.device.error{border-left-color:var(--red)}
+.device.idle{border-left-color:var(--text3)}
+.device-top{display:flex;align-items:center;gap:6px}
+.device-name{font-weight:600;font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.device-uptime{margin-left:auto;font-family:var(--mono);font-size:10px;color:var(--text3);font-variant-numeric:tabular-nums}
+.device-sub{display:flex;align-items:center;gap:6px;margin-top:3px;font-family:var(--mono);font-size:10px;color:var(--text3)}
+.device-endpoint{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.device-vehicle{display:flex;gap:5px;margin-top:5px;flex-wrap:wrap}
+.chip{font-family:var(--mono);font-size:9px;padding:1px 5px;border-radius:3px;letter-spacing:0.3px;background:rgba(100,116,139,0.18);color:var(--text2)}
+.chip.armed{background:var(--red-dim);color:var(--red)}
+.chip.disarmed{background:var(--green-dim);color:var(--green)}
+.chip.low{background:var(--amber-dim);color:var(--amber)}
+.device-actions{display:flex;gap:5px;margin-top:7px}
+.device-actions .mini-btn{margin-left:0}
+.device-error{margin-top:4px;font-size:10px;color:var(--red);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.empty-note{font-size:11px;color:var(--text3);text-align:center;padding:14px 8px;line-height:1.5}
+
+/* Modal */
+.modal-backdrop{position:fixed;inset:0;background:rgba(3,7,18,0.75);display:flex;align-items:center;justify-content:center;z-index:100;backdrop-filter:blur(3px)}
+.modal{background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:18px;width:min(380px,92vw);max-height:90vh;overflow-y:auto}
+.modal h3{font-size:14px;margin-bottom:14px;color:var(--text)}
+.modal .field label{flex:0 0 78px}
+.modal .field input[type=text],.modal .field input[type=number],.modal .field select{flex:1;font-family:var(--mono);font-size:12px;padding:6px 8px;background:var(--bg);border:1px solid var(--border);border-radius:4px;color:var(--text)}
+.modal-actions{display:flex;gap:8px;margin-top:16px}
+.modal-actions .ctrl-btn{flex:1}
+.modal-error{font-size:11px;color:var(--red);margin-top:10px;min-height:14px}
+.modal-hint{font-size:10px;color:var(--text3);line-height:1.5;margin-top:12px;padding-top:10px;border-top:1px solid var(--border)}
+
 /* Settings / simulator */
 .settings{margin-bottom:12px}
 .sim-head{display:flex;align-items:center;gap:8px;margin-bottom:8px}
@@ -199,16 +237,28 @@ html,body{height:100%;font-family:var(--font);background:var(--bg);color:var(--t
   </div>
 
   <div class="control-panel">
-    <div class="panel-title">Connection</div>
-    <div class="connect-form">
-      <div class="connect-row">
-        <input type="text" id="in-host" value="localhost" placeholder="Host">
-        <input type="text" id="in-port" value="5780" placeholder="Port" style="max-width:70px">
+    <!-- Hub mode: roster of devices the hub holds sessions with -->
+    <div id="hub-panel" hidden>
+      <div class="panel-title">
+        Devices
+        <button class="mini-btn" id="btn-add-device" onclick="openDeviceDialog()">+ Add</button>
       </div>
-      <div class="connect-row">
-        <input type="text" id="in-name" value="WebUI" placeholder="Display name">
+      <div class="device-list" id="device-list"></div>
+    </div>
+
+    <!-- Direct mode: single broker, no hub -->
+    <div id="direct-panel" hidden>
+      <div class="panel-title">Connection</div>
+      <div class="connect-form">
+        <div class="connect-row">
+          <input type="text" id="in-host" placeholder="Host">
+          <input type="text" id="in-port" placeholder="Port" style="max-width:70px">
+        </div>
+        <div class="connect-row">
+          <input type="text" id="in-name" value="WebUI" placeholder="Display name">
+        </div>
+        <button class="ctrl-btn primary" id="btn-connect" onclick="toggleConnection()">Connect</button>
       </div>
-      <button class="ctrl-btn primary" id="btn-connect" onclick="toggleConnection()">Connect</button>
     </div>
 
     <div class="settings" id="sim-panel" hidden>
@@ -304,18 +354,71 @@ const state = {
   flight_mode:'', satellites:0, fix_type:0
 };
 
-// --- Connection ---
+// --- Mode detection ---
+//
+// The same page is served by a plain broker and by the hub. Ask which, then
+// show either a device roster or a single-connection form. If /api/mode isn't
+// there at all (an older broker), assume direct — that's the safe fallback.
+
+let appMode = null;          // 'hub' | 'direct'
+let allowDeviceEdit = true;
+
+async function detectMode() {
+  let mode = 'direct';
+  try {
+    const r = await fetch('api/mode', {cache: 'no-store'});
+    if (r.ok) {
+      const info = await r.json();
+      mode = info.mode === 'hub' ? 'hub' : 'direct';
+      if (info.allow_device_edit === false) allowDeviceEdit = false;
+    }
+  } catch (e) { /* offline or old broker — direct it is */ }
+
+  appMode = mode;
+  document.getElementById('hub-panel').hidden = mode !== 'hub';
+  document.getElementById('direct-panel').hidden = mode === 'hub';
+  document.getElementById('btn-add-device').hidden = !allowDeviceEdit;
+  document.querySelector('.logo span').textContent = mode === 'hub' ? 'hub' : 'direct';
+
+  if (mode === 'hub') connectHub();
+  else prepareDirect();
+}
+
+// --- Direct mode ---
+//
+// Default to whoever served this page. location.port is EMPTY on a standard
+// https:// URL (443 is implied), so it must not be treated as "unknown" —
+// that bug is why the deployed page used to try to reach localhost:5780.
+
+function serverOrigin() {
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  const host = location.hostname || 'localhost';
+  const port = location.port;                       // '' behind a proxy
+  return {proto, host, port, base: port ? `${proto}://${host}:${port}` : `${proto}://${host}`};
+}
+
+function prepareDirect() {
+  const {host, port} = serverOrigin();
+  document.getElementById('in-host').value = host;
+  document.getElementById('in-port').value = port;   // blank = default port
+  document.getElementById('in-port').placeholder = 'default';
+  // Served by a broker means there's a broker to talk to — just connect.
+  if (location.protocol.startsWith('http')) connect(host, port);
+}
 
 function toggleConnection() {
   if (connected) { disconnect(); return; }
-  const host = document.getElementById('in-host').value;
-  const port = document.getElementById('in-port').value;
-  connect(host, port);
+  connect(document.getElementById('in-host').value,
+          document.getElementById('in-port').value);
 }
 
-function connect(host, port) {
+function connect(host, port, prefix) {
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-  const base = `${proto}://${host}:${port}`;
+  // An empty port means "the protocol default" — appending a bare colon
+  // would produce a malformed URL.
+  const origin = port ? `${proto}://${host}:${port}` : `${proto}://${host}`;
+  // Hub mode routes through /device/<id>; direct mode talks to the root.
+  const base = origin + (prefix || '');
 
   wsMav = new WebSocket(`${base}/mavlink`);
   wsMav.binaryType = 'arraybuffer';
@@ -432,6 +535,193 @@ function handleControlMsg(msg) {
   } else if (op === 'sim_status') {
     updateSimUI(msg);
   }
+}
+
+// --- Hub mode ---
+//
+// One socket to the hub carries the roster and device management. Selecting a
+// device opens a second pair of sockets relayed through the hub to that
+// device's broker, so claiming control here is identical to claiming it
+// directly on the aircraft.
+
+let wsHub = null;
+let roster = [];
+let selectedDevice = null;
+let hubRetry = null;
+
+function connectHub() {
+  const {base} = serverOrigin();
+  wsHub = new WebSocket(`${base}/hub`);
+
+  wsHub.onopen = () => {
+    logEvent('Hub connected');
+    if (hubRetry) { clearTimeout(hubRetry); hubRetry = null; }
+  };
+  wsHub.onmessage = e => {
+    let msg; try { msg = JSON.parse(e.data); } catch (err) { return; }
+    if (msg.op === 'roster') {
+      roster = msg.devices || [];
+      if (msg.allow_device_edit === false) {
+        allowDeviceEdit = false;
+        document.getElementById('btn-add-device').hidden = true;
+      }
+      renderRoster();
+    } else if (msg.op === 'ack' && msg.result !== 'ok') {
+      logEvent(`Hub: ${msg.reason || msg.result}`, 'denied');
+    }
+  };
+  wsHub.onclose = () => {
+    logEvent('Hub disconnected — retrying', 'denied');
+    // The hub going away shouldn't require a page reload.
+    if (!hubRetry) hubRetry = setTimeout(() => { hubRetry = null; connectHub(); }, 3000);
+  };
+}
+
+function sendHub(op, extra) {
+  if (!wsHub || wsHub.readyState !== 1) return;
+  wsHub.send(JSON.stringify({op, ...extra}));
+}
+
+function renderRoster() {
+  const el = document.getElementById('device-list');
+  if (!roster.length) {
+    el.innerHTML = '<div class="empty-note">No devices yet.<br>Add one running mavguard to get started.</div>';
+    return;
+  }
+  el.innerHTML = roster.map(d => {
+    const s = d.session || {};
+    const v = s.vehicle || {};
+    const state = s.state || 'idle';
+    const sel = selectedDevice === d.id ? ' selected' : '';
+
+    const chips = [];
+    if (state === 'connected') {
+      chips.push(`<span class="chip ${v.armed ? 'armed' : 'disarmed'}">${v.armed ? 'ARMED' : 'DISARMED'}</span>`);
+      if (v.mode) chips.push(`<span class="chip">${esc(v.mode)}</span>`);
+      if (v.battery_pct !== null && v.battery_pct !== undefined)
+        chips.push(`<span class="chip${v.battery_pct < 25 ? ' low' : ''}">${v.battery_pct}%</span>`);
+      if (v.satellites) chips.push(`<span class="chip">${v.satellites} sats</span>`);
+    }
+
+    const uptime = state === 'connected' ? fmtDuration(s.uptime_s) : stateLabel(state);
+    const recon = s.reconnects ? ` · ${s.reconnects} reconnect${s.reconnects === 1 ? '' : 's'}` : '';
+
+    return `<div class="device ${state}${sel}" onclick="selectDevice('${d.id}')">
+      <div class="device-top">
+        <span class="device-name">${esc(d.name)}</span>
+        <span class="device-uptime">${uptime}</span>
+      </div>
+      <div class="device-sub">
+        <span class="device-endpoint">${esc(d.host)}:${d.port}</span>
+        <span>${s.subscribers ? '👁 ' + s.subscribers : ''}${recon}</span>
+      </div>
+      ${chips.length ? `<div class="device-vehicle">${chips.join('')}</div>` : ''}
+      ${s.last_error && state === 'error' ? `<div class="device-error">${esc(s.last_error)}</div>` : ''}
+      <div class="device-actions" onclick="event.stopPropagation()">
+        <button class="mini-btn" onclick="sendHub('${d.enabled ? 'disconnect_device' : 'connect_device'}',{device_id:'${d.id}'})">${d.enabled ? 'Pause' : 'Resume'}</button>
+        <button class="mini-btn" onclick="downloadLog('${d.id}')">Log</button>
+        ${allowDeviceEdit ? `<button class="mini-btn" onclick="openDeviceDialog('${d.id}')">Edit</button>` : ''}
+      </div>
+    </div>`;
+  }).join('');
+}
+
+function stateLabel(state) {
+  return {idle: 'paused', connecting: 'connecting…', reconnecting: 'retrying…',
+          error: 'unreachable', connected: ''}[state] || state;
+}
+
+function fmtDuration(sec) {
+  sec = Math.floor(sec || 0);
+  const d = Math.floor(sec / 86400), h = Math.floor(sec % 86400 / 3600);
+  const m = Math.floor(sec % 3600 / 60), s = sec % 60;
+  if (d) return `${d}d ${h}h`;
+  if (h) return `${h}h ${m}m`;
+  if (m) return `${m}m ${s}s`;
+  return `${s}s`;
+}
+
+function selectDevice(id) {
+  if (selectedDevice === id) return;
+  disconnect();
+  selectedDevice = id;
+  resetVehicleState();
+  renderRoster();
+  const dev = roster.find(d => d.id === id);
+  logEvent(`Watching ${dev ? dev.name : id}`);
+  const {host, port} = serverOrigin();
+  connect(host, port, `/device/${id}`);
+}
+
+function resetVehicleState() {
+  trail = [];
+  Object.assign(state, {
+    lat: 0, lon: 0, alt_msl: 0, alt_agl: 0, heading: 0, speed: 0,
+    roll: 0, pitch: 0, yaw: 0, battery: -1, armed: false,
+    flight_mode: '', satellites: 0, fix_type: 0
+  });
+  updateUI();
+}
+
+function downloadLog(id) {
+  window.open(`api/devices/${encodeURIComponent(id)}/log?format=jsonl`, '_blank');
+}
+
+// --- Device add/edit dialog ---
+
+function openDeviceDialog(id) {
+  const dev = id ? roster.find(d => d.id === id) : null;
+  const backdrop = document.createElement('div');
+  backdrop.className = 'modal-backdrop';
+  backdrop.onclick = e => { if (e.target === backdrop) backdrop.remove(); };
+  backdrop.innerHTML = `<div class="modal">
+    <h3>${dev ? 'Edit device' : 'Add device'}</h3>
+    <div class="field"><label for="d-name">Name</label>
+      <input type="text" id="d-name" value="${dev ? esc(dev.name) : ''}" placeholder="Bench A — Cube Orange"></div>
+    <div class="field"><label for="d-host">Host</label>
+      <input type="text" id="d-host" value="${dev ? esc(dev.host) : ''}" placeholder="192.0.2.61"></div>
+    <div class="field"><label for="d-port">MAVLink</label>
+      <input type="number" id="d-port" value="${dev ? dev.port : 5760}"></div>
+    <div class="field"><label for="d-cport">Control</label>
+      <input type="number" id="d-cport" value="${dev ? dev.control_port : 5790}"></div>
+    <div class="field"><label for="d-notes">Notes</label>
+      <input type="text" id="d-notes" value="${dev ? esc(dev.notes || '') : ''}" placeholder="optional"></div>
+    <div class="modal-error" id="d-error"></div>
+    <div class="modal-actions">
+      <button class="ctrl-btn primary" id="d-save">${dev ? 'Save' : 'Add'}</button>
+      ${dev ? '<button class="ctrl-btn danger" id="d-del">Remove</button>' : ''}
+      <button class="ctrl-btn" id="d-cancel">Cancel</button>
+    </div>
+    <div class="modal-hint">Ports are the ones on the device's mavguard:
+      its TCP client port (default 5760) and control channel (default 5790).
+      The hub dials out to these — your browser never connects directly.</div>
+  </div>`;
+  document.body.appendChild(backdrop);
+
+  const val = id2 => document.getElementById(id2).value.trim();
+  backdrop.querySelector('#d-cancel').onclick = () => backdrop.remove();
+  backdrop.querySelector('#d-save').onclick = () => {
+    const payload = {
+      name: val('d-name'), host: val('d-host'),
+      port: parseInt(val('d-port'), 10) || 5760,
+      control_port: parseInt(val('d-cport'), 10) || 5790,
+      notes: val('d-notes'),
+    };
+    if (!payload.name || !payload.host) {
+      document.getElementById('d-error').textContent = 'Name and host are required.';
+      return;
+    }
+    if (dev) sendHub('update_device', {device_id: dev.id, ...payload});
+    else sendHub('add_device', payload);
+    backdrop.remove();
+  };
+  const del = backdrop.querySelector('#d-del');
+  if (del) del.onclick = () => {
+    if (selectedDevice === dev.id) { disconnect(); selectedDevice = null; }
+    sendHub('remove_device', {device_id: dev.id});
+    backdrop.remove();
+  };
+  document.getElementById('d-name').focus();
 }
 
 // --- Simulator ---
@@ -778,11 +1068,9 @@ mapCanvas.addEventListener('wheel', e => {
 window.addEventListener('resize', drawMap);
 drawMap();
 
-// Auto-connect if served from the same host
-if (location.hostname && location.port) {
-  document.getElementById('in-host').value = location.hostname;
-  document.getElementById('in-port').value = location.port;
-}
+// Decide whether we're talking to a hub or a single broker, then wire up
+// accordingly. Everything else keys off that.
+detectMode();
 </script>
 </body>
 </html>

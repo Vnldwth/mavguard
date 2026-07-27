@@ -1,0 +1,49 @@
+# mavguard-hub — one address, many drones.
+#
+#   mavguard-hub --config hub.toml
+#   open http://localhost:5800/
+#
+# The hub holds a persistent connection to each enabled device, so unattended
+# tests keep running and logging when no browser is open. Devices are managed
+# from the UI; this file only configures the hub itself.
+
+[hub]
+bind = "0.0.0.0"
+port = 5800
+
+# Device roster. Plain JSON, safe to hand-edit while the hub is stopped.
+registry_file = "/var/lib/mavguard-hub/devices.json"
+
+# How often the roster (uptime, battery, link staleness) is pushed to open
+# browsers. The hub pushes; browsers never poll.
+status_interval_s = 2.0
+prune_interval_s = 3600.0
+
+# Whether browsers may add/edit/remove devices. The hub has NO authentication
+# of its own — it expects to sit behind the Pangolin/Authentik gate. Set this
+# false for a shared read-only view.
+allow_device_edit = true
+
+[log]
+enabled = true
+directory = "/var/lib/mavguard-hub/logs"
+
+# Events (arm, mode change, link up/down, GPS fix, battery steps, STATUSTEXT)
+# are always written as they happen. Snapshots sample position and battery on
+# this interval — dense enough to plot a night, sparse enough not to fill a
+# disk. One JSONL file per device per UTC day.
+snapshot_interval_s = 10.0
+retention_days = 30
+max_read_lines = 5000
+
+# ── Offline / field use ──────────────────────────────────────────────
+#
+# Nothing here needs the internet. For a laptop in a field with a drone on a
+# local network, the hub works unchanged — point it at a writable directory
+# and bind loopback:
+#
+#   mavguard-hub --bind 127.0.0.1 --registry ~/.mavguard/devices.json \
+#                --log-dir ~/.mavguard/logs
+#
+# Or skip the hub entirely: a plain `mavguard` broker serves the same UI in
+# direct mode, connected to just itself. See docs/CONNECTIONS.md.

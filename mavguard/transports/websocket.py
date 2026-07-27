@@ -54,6 +54,7 @@ class WebSocketClientTransport(ClientTransport):
         self._app = web.Application()
         self._app.router.add_get("/mavlink", self._handle_ws)
         self._app.router.add_get("/control", self._handle_control_ws)
+        self._app.router.add_get("/api/mode", self._api_mode)
 
         ui_dir = Path(__file__).parent.parent / "ui"
         if ui_dir.is_dir():
@@ -69,6 +70,15 @@ class WebSocketClientTransport(ClientTransport):
     async def _serve_ui(self, request: web.Request) -> web.FileResponse:
         ui_file = Path(__file__).parent.parent / "ui" / "index.html"
         return web.FileResponse(ui_file)
+
+    async def _api_mode(self, request: web.Request) -> web.Response:
+        """Tell the UI it's talking to a single broker, not a hub.
+
+        The same page is served by both; this is how it decides whether to
+        show a device roster or connect straight to whoever served it. A
+        field laptop with no hub gets the direct path automatically.
+        """
+        return web.json_response({"mode": "direct"})
 
     async def _handle_ws(self, request: web.Request) -> web.WebSocketResponse:
         ws = web.WebSocketResponse()
