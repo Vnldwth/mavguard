@@ -893,3 +893,51 @@ class TestHubServer:
             assert hub._sessions == {}
         finally:
             await hub.stop()
+
+
+class TestNonVehicleHeartbeats:
+    """A HEARTBEAT does not imply an aircraft.
+
+    mavguard emits its own so a GCS can see the broker is alive; gimbals,
+    companion computers and other ground stations do too. Treating them as
+    the vehicle makes armed state and flight mode flip between the truth and
+    "disarmed, STABILIZE" once a second — which is what a pilot sees as an
+    arm indicator that won't settle and a takeoff button that flickers.
+    """
+
+    @staticmethod
+    def broker_heartbeat():
+        from mavguard.mavlink_util import build_heartbeat_v2
+        return build_heartbeat_v2(1, 191, 0)
+
+    def test_mavguards_own_heartbeat_is_marked_invalid(self):
+        payload = self.broker_heartbeat()[10:-2]
+        assert payload[5] == 8, "expected MAV_AUTOPILOT_INVALID"
+
+    def test_broker_heartbeat_does_not_change_armed_state(self):
+        d = TelemetryDecoder()
+        d.feed(heartbeat(mode=5, armed=True), 0, 1.0)
+        assert d.state.armed is True
+
+        d.feed(self.broker_heartbeat(), 0, 2.0)
+        assert d.state.armed is True, "mavguard's heartbeat disarmed the vehicle"
+        assert d.state.mode == "LOITER"
+
+    def test_broker_heartbeat_emits_no_events(self):
+        """Otherwise the flight log fills with armed/disarmed pairs at 1 Hz."""
+        d = TelemetryDecoder()
+        d.feed(heartbeat(mode=5, armed=True), 0, 1.0)
+        assert d.feed(self.broker_heartbeat(), 0, 2.0) == []
+
+    def test_interleaved_heartbeats_keep_the_vehicle_state(self):
+        d = TelemetryDecoder()
+        for i in range(10):
+            d.feed(heartbeat(mode=5, armed=True), 0, float(i))
+            d.feed(self.broker_heartbeat(), 0, i + 0.5)
+            assert d.state.armed is True
+            assert d.state.mode == "LOITER"
+
+    def test_a_real_autopilot_is_still_accepted(self):
+        d = TelemetryDecoder()
+        d.feed(heartbeat(mode=6, armed=False), 0, 1.0)
+        assert d.state.mode == "RTL"

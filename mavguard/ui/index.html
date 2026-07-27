@@ -1807,6 +1807,12 @@ function processMsg(msgId, buf, payloadStart, payloadLen, frameStart) {
     if (txt && txt !== lastStatusText) { lastStatusText = txt; logEvent(txt); }
   }
   else if (msgId === HEARTBEAT && payloadLen >= 9) {
+    // Not every heartbeat is an aircraft. mavguard emits its own so a GCS
+    // can see the broker is alive, and so do gimbals and other ground
+    // stations — all marked MAV_AUTOPILOT_INVALID. Treating them as the
+    // vehicle makes armed state and mode flicker between the truth and
+    // "disarmed, STABILIZE" once a second.
+    if (dv.getUint8(5) === 8) return;
     // Learn who we're talking to. Addressing the wrong system id means every
     // command is ignored with no error at all.
     const sysId = buf[frameStart + 5], compId = buf[frameStart + 6];

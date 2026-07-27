@@ -25,6 +25,13 @@ STATUSTEXT = 253
 
 MAV_MODE_FLAG_SAFETY_ARMED = 0x80
 
+# A HEARTBEAT does not imply a vehicle. mavguard itself emits one (so a GCS
+# sees the broker is alive), as do gimbals, companion computers, and other
+# ground stations — all with autopilot = MAV_AUTOPILOT_INVALID. Treating
+# those as the aircraft makes armed state and flight mode flip between the
+# truth and "disarmed, mode 0" at whatever rate they are sent.
+MAV_AUTOPILOT_INVALID = 8
+
 # ArduCopter custom_mode → name.
 COPTER_MODES = {
     0: "STABILIZE", 1: "ACRO", 2: "ALT_HOLD", 3: "AUTO", 4: "GUIDED",
@@ -121,6 +128,8 @@ class TelemetryDecoder:
     def _heartbeat(self, b: bytes, now: float) -> list[dict]:
         if len(b) < 9:
             return []
+        if b[5] == MAV_AUTOPILOT_INVALID:
+            return []               # not an aircraft; ignore it entirely
         custom_mode = struct.unpack_from("<I", b, 0)[0]
         base_mode = b[6]
         armed = bool(base_mode & MAV_MODE_FLAG_SAFETY_ARMED)
