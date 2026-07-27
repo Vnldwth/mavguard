@@ -22,12 +22,27 @@ from mavguard.hub.registry import Device
 from mavguard.hub.telemetry import TelemetryDecoder
 from mavguard.mavlink_util import extract_frames
 
+# Messages only a vehicle produces. HEARTBEAT is deliberately absent:
+# mavguard sends its own, so counting it would mask a vanished aircraft.
+VEHICLE_MSG_IDS = frozenset({
+    1,    # SYS_STATUS
+    24,   # GPS_RAW_INT
+    30,   # ATTITUDE
+    33,   # GLOBAL_POSITION_INT
+    74,   # VFR_HUD
+})
+
 log = logging.getLogger(__name__)
 
 # Backoff schedule for a dropped link. A radio link on a bench flaps; retrying
 # hard for the first few seconds catches the common case, then we back off so
 # a genuinely powered-down rig doesn't generate a connection storm.
 BACKOFF_SCHEDULE = (1, 2, 5, 10, 20, 30, 60)
+
+# How long without a message *from the aircraft* before the roster stops
+# calling it healthy. Bytes alone are not evidence: mavguard emits its own
+# heartbeat, so a link whose vehicle has vanished still carries traffic.
+VEHICLE_SILENT_AFTER_S = 5.0
 
 
 class LinkState(str, Enum):
@@ -54,6 +69,9 @@ class DeviceSession:
         self.reconnects = 0
         self.bytes_rx = 0
         self.bytes_tx = 0
+        # Last time the *aircraft* said something, as distinct from the last
+        # time any byte arrived.
+        self.last_vehicle_rx: float | None = None
 
         self.decoder = TelemetryDecoder()
 
@@ -162,6 +180,7 @@ class DeviceSession:
     def _ingest(self, data: bytes) -> None:
         self.bytes_rx += len(data)
         self.last_rx = time.time()
+        before = self.decoder.state.msg_count
 
         # Relay raw, exactly as received — v2 signatures must survive.
         for cb in list(self._subscribers.values()):
@@ -172,10 +191,15 @@ class DeviceSession:
 
         self._buffer.extend(data)
         now = self.last_rx
+        vehicle_seen = False
         for frame, msg_id in extract_frames(self._buffer):
+            if msg_id in VEHICLE_MSG_IDS:
+                vehicle_seen = True
             for event in self.decoder.feed(frame, msg_id, now):
                 kind = event.pop("event")
                 self._log.write_event(kind, event, now)
+        if vehicle_seen:
+            self.last_vehicle_rx = now
         self._log.maybe_snapshot(self.decoder.state.summary(), now)
 
     # ── outbound (browser → device) ──────────────────────────────
@@ -213,10 +237,22 @@ class DeviceSession:
             with contextlib.suppress(RuntimeError):
                 asyncio.create_task(self._on_change(self.device.id))
 
+    def vehicle_silent_for(self) -> float | None:
+        if self.last_vehicle_rx is None:
+            return None
+        return time.time() - self.last_vehicle_rx
+
     def status(self) -> dict:
         now = time.time()
+        silent = self.vehicle_silent_for()
+        # A connected link whose aircraft has gone quiet is not healthy, and
+        # saying so is the difference between "the radio dropped" and a
+        # roster that lies.
+        telemetry_ok = silent is not None and silent < VEHICLE_SILENT_AFTER_S
         return {
             "device_id": self.device.id,
+            "telemetry_ok": telemetry_ok,
+            "vehicle_silent_s": round(silent, 1) if silent is not None else None,
             "name": self.device.name,
             "endpoint": self.device.endpoint(),
             "enabled": self.device.enabled,

@@ -941,3 +941,63 @@ class TestNonVehicleHeartbeats:
         d = TelemetryDecoder()
         d.feed(heartbeat(mode=6, armed=False), 0, 1.0)
         assert d.state.mode == "RTL"
+
+
+class TestVehicleLiveness:
+    """A link being up is not evidence the aircraft is there.
+
+    mavguard emits its own heartbeat, so a router whose radio has died keeps
+    the byte stream flowing and the session looking healthy. Found exactly
+    that way: the roster reported a device connected with sub-second
+    freshness while its simulator had been dead for minutes.
+    """
+
+    @pytest.fixture
+    def session(self, log_config):
+        from mavguard.hub.registry import Device
+        from mavguard.hub.session import DeviceSession
+
+        return DeviceSession(
+            Device(id="d", name="D", host="127.0.0.1"),
+            LogStore(log_config).for_device("d"))
+
+    def test_no_telemetry_yet_is_not_ok(self, session):
+        st = session.status()
+        assert st["telemetry_ok"] is False
+        assert st["vehicle_silent_s"] is None
+
+    def test_vehicle_telemetry_marks_it_live(self, session):
+        session._ingest(build_v2_frame(33, struct.pack(
+            "<IiiiihhhH", 0, 334445000, -1175843000, 0, 0, 0, 0, 0, 0)))
+        st = session.status()
+        assert st["telemetry_ok"] is True
+        assert st["vehicle_silent_s"] < 1
+
+    def test_mavguards_own_heartbeat_does_not_count_as_the_vehicle(self, session):
+        """The exact failure: bytes keep arriving, the aircraft is gone."""
+        from mavguard.mavlink_util import build_heartbeat_v2
+
+        session._ingest(build_heartbeat_v2(1, 191, 0))
+        assert session.bytes_rx > 0, "bytes did arrive"
+        assert session.status()["telemetry_ok"] is False, \
+            "a broker heartbeat made a dead vehicle look alive"
+
+    def test_going_quiet_is_reported(self, session):
+        from mavguard.hub.session import VEHICLE_SILENT_AFTER_S
+
+        session._ingest(build_v2_frame(74, struct.pack(
+            "<ffffhH", 0, 0, 0, 0, 0, 0)))
+        assert session.status()["telemetry_ok"] is True
+        session.last_vehicle_rx -= VEHICLE_SILENT_AFTER_S + 1
+        st = session.status()
+        assert st["telemetry_ok"] is False
+        assert st["vehicle_silent_s"] > VEHICLE_SILENT_AFTER_S
+
+    @pytest.mark.parametrize("msg_id,payload", [
+        (1, struct.pack("<IIIHHhHHHHHHb", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 50)),
+        (24, struct.pack("<QiiiHHHHBB", 0, 0, 0, 0, 0, 0, 0, 0, 3, 10)),
+        (30, struct.pack("<Iffffff", 0, 0, 0, 0, 0, 0, 0)),
+    ])
+    def test_any_vehicle_message_counts(self, session, msg_id, payload):
+        session._ingest(build_v2_frame(msg_id, payload))
+        assert session.status()["telemetry_ok"] is True

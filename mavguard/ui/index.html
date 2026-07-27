@@ -125,6 +125,7 @@ html,body{height:100%;font-family:var(--font);background:var(--bg);color:var(--t
 .device.connected{border-left-color:var(--green)}
 .device.connecting,.device.reconnecting{border-left-color:var(--amber)}
 .device.error{border-left-color:var(--red)}
+.device.stale{border-left-color:var(--amber)}
 .device.idle{border-left-color:var(--text3)}
 .device-top{display:flex;align-items:center;gap:6px}
 .device-name{font-weight:600;font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -1044,7 +1045,9 @@ function renderRoster() {
     const sel = selectedDevice === d.id ? ' selected' : '';
 
     const chips = [];
-    if (state === 'connected') {
+    if (silent) {
+      chips.push(`<span class="chip low">silent ${Math.round(s.vehicle_silent_s || 0)}s</span>`);
+    } else if (state === 'connected') {
       chips.push(`<span class="chip ${v.armed ? 'armed' : 'disarmed'}">${v.armed ? 'ARMED' : 'DISARMED'}</span>`);
       if (v.mode) chips.push(`<span class="chip">${esc(v.mode)}</span>`);
       if (v.battery_pct !== null && v.battery_pct !== undefined)
@@ -1052,10 +1055,15 @@ function renderRoster() {
       if (v.satellites) chips.push(`<span class="chip">${v.satellites} sats</span>`);
     }
 
-    const uptime = state === 'connected' ? fmtDuration(s.uptime_s) : stateLabel(state);
+    // A link can be up while the aircraft has gone quiet — a dead radio, a
+    // powered-down vehicle. Saying "connected" then is a roster that lies.
+    const silent = state === 'connected' && s.telemetry_ok === false;
+    const uptime = silent ? 'no telemetry'
+                 : state === 'connected' ? fmtDuration(s.uptime_s)
+                 : stateLabel(state);
     const recon = s.reconnects ? ` · ${s.reconnects} reconnect${s.reconnects === 1 ? '' : 's'}` : '';
 
-    return `<div class="device ${state}${sel}" onclick="selectDevice('${d.id}')">
+    return `<div class="device ${silent ? 'stale' : state}${sel}" onclick="selectDevice('${d.id}')">
       <div class="device-top">
         <span class="device-name">${esc(d.name)}</span>
         <span class="device-uptime">${uptime}</span>

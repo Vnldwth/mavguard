@@ -20,6 +20,10 @@ from typing import Callable
 
 log = logging.getLogger(__name__)
 
+# A radio or a USB cable comes and goes. Retry quickly at first for the
+# common brief drop, then back off.
+SOURCE_BACKOFF = (1, 2, 5, 10, 20, 30)
+
 try:
     import serial_asyncio
 
@@ -61,11 +65,30 @@ class SerialSource(Source):
         self._task: asyncio.Task | None = None
 
     async def start(self, on_data) -> None:
-        self._reader, self._writer = await serial_asyncio.open_serial_connection(
-            url=self._port, baudrate=self._baud)
-        log.info("Serial open: %s @ %d", self._port, self._baud)
+        # A USB radio unplugged and replugged must come back on its own.
+        self._task = asyncio.create_task(self._connect_loop(on_data))
 
-        async def pump():
+    async def _connect_loop(self, on_data) -> None:
+        attempt = 0
+        while True:
+            try:
+                self._reader, self._writer = \
+                    await serial_asyncio.open_serial_connection(
+                        url=self._port, baudrate=self._baud)
+            except Exception as e:  # noqa: BLE001 — pyserial raises broadly
+                delay = SOURCE_BACKOFF[min(attempt, len(SOURCE_BACKOFF) - 1)]
+                if attempt == 0:
+                    log.warning("Serial %s unavailable (%s) — retrying",
+                                self._port, e)
+                attempt += 1
+                try:
+                    await asyncio.sleep(delay)
+                except asyncio.CancelledError:
+                    return
+                continue
+
+            log.info("Serial open: %s @ %d", self._port, self._baud)
+            attempt = 0
             try:
                 while True:
                     data = await self._reader.read(1024)
@@ -76,9 +99,12 @@ class SerialSource(Source):
             except asyncio.CancelledError:
                 return
             except Exception:
-                log.exception("Serial read error on %s", self._port)
-
-        self._task = asyncio.create_task(pump())
+                log.exception("Serial read error on %s — reopening",
+                              self._port)
+            finally:
+                if self._writer:
+                    self._writer.close()
+                    self._reader = self._writer = None
 
     async def send(self, data: bytes) -> None:
         if self._writer:
@@ -143,24 +169,49 @@ class TcpSource(Source):
         self._task: asyncio.Task | None = None
 
     async def start(self, on_data) -> None:
-        self._reader, self._writer = await asyncio.open_connection(
-            self._host, self._port)
-        log.info("TCP connected: %s:%d", self._host, self._port)
+        # Reconnect rather than ending on EOF. A source that dies silently
+        # leaves the router still attached to the hub and still emitting its
+        # broker's heartbeat, so the roster shows a healthy device for a
+        # vehicle that is no longer there.
+        self._task = asyncio.create_task(self._connect_loop(on_data))
 
-        async def pump():
+    async def _connect_loop(self, on_data) -> None:
+        attempt = 0
+        while True:
+            try:
+                self._reader, self._writer = await asyncio.open_connection(
+                    self._host, self._port)
+            except (OSError, asyncio.TimeoutError) as e:
+                delay = SOURCE_BACKOFF[min(attempt, len(SOURCE_BACKOFF) - 1)]
+                if attempt == 0:
+                    log.warning("TCP source %s:%d unreachable (%s) — retrying",
+                                self._host, self._port, e)
+                attempt += 1
+                try:
+                    await asyncio.sleep(delay)
+                except asyncio.CancelledError:
+                    return
+                continue
+            except asyncio.CancelledError:
+                return
+
+            log.info("TCP connected: %s:%d", self._host, self._port)
+            attempt = 0
             try:
                 while True:
                     data = await self._reader.read(4096)
                     if not data:
-                        log.warning("TCP source EOF")
-                        return
+                        log.warning("TCP source EOF — reconnecting")
+                        break
                     on_data(data)
             except asyncio.CancelledError:
                 return
             except Exception:
-                log.exception("TCP source read error")
-
-        self._task = asyncio.create_task(pump())
+                log.exception("TCP source read error — reconnecting")
+            finally:
+                if self._writer:
+                    self._writer.close()
+                    self._reader = self._writer = None
 
     async def send(self, data: bytes) -> None:
         if self._writer and not self._writer.is_closing():
