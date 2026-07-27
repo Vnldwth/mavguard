@@ -51,6 +51,15 @@ def main() -> None:
                    help="stable id so this kit reclaims its roster entry "
                         "(default: this machine's hostname)")
     p.add_argument("--notes", help="free text shown in the roster")
+    p.add_argument("--broker-config", dest="broker_config",
+                   help="mavguard config for the broker this router runs; "
+                        "without it (or --trust-local) the link is "
+                        "telemetry-only")
+    p.add_argument("--trust-local", dest="trust_local", action="store_true",
+                   help="treat anyone who reaches this router as a pilot. "
+                        "For offline field use where physical proximity IS "
+                        "the authorisation — wrong anywhere a network can "
+                        "reach it")
     p.add_argument("--insecure", action="store_true",
                    help="skip TLS verification (self-signed hub)")
     p.add_argument("-v", "--verbose", action="store_true")
@@ -74,8 +83,17 @@ def main() -> None:
         config.agent_id = args.agent_id
     if args.notes:
         config.notes = args.notes
+    if args.broker_config:
+        config.broker_config = args.broker_config
+    if args.trust_local:
+        config.trust_local = True
     if args.insecure:
         config.verify_tls = False
+
+    if not config.broker_config and not config.trust_local:
+        log.warning("No --broker-config and no --trust-local: this router "
+                    "enforces nothing, so the hub will keep the link "
+                    "telemetry-only and no one will be able to command.")
 
     # A stable identity means a returning kit reclaims its own roster entry
     # instead of accumulating "field-quad-2", "field-quad-3", ...
