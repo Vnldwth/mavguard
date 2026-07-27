@@ -876,6 +876,11 @@ function disconnect() {
   if (wsCtrl) wsCtrl.close();
   wsMav = wsCtrl = null;
   connected = false;
+  // Authority came from a connection that no longer exists.
+  myRole = 'observer';
+  ownershipState = {status: 'unowned', owner: null};
+  renderRole();
+  updateDeck();
 }
 
 function setDot(which, on) {
@@ -904,8 +909,16 @@ function renderRole() {
 }
 
 function sendCtrl(op, extra) {
-  if (!wsCtrl || wsCtrl.readyState !== 1) return;
+  if (!wsCtrl || wsCtrl.readyState !== 1) {
+    // Silence here reads as a broken button. Say what happened.
+    logEvent(`Cannot ${op}: control channel is not connected`, 'denied');
+    if (authConfig.required && !identity) {
+      logEvent('Sign in, then reconnect.', 'denied');
+    }
+    return false;
+  }
   wsCtrl.send(JSON.stringify({op, ...extra}));
+  return true;
 }
 
 // --- Control message handling ---
@@ -928,6 +941,8 @@ function handleControlMsg(msg) {
     if (ref === 'identify') {
       if (msg.result !== 'ok') {
         logEvent(`Identify rejected: ${msg.reason || 'unknown'}`, 'denied');
+        myRole = 'observer';
+        renderRole();
         if (authConfig.required) logout();
         return;
       }
@@ -1196,9 +1211,17 @@ function updateDeck() {
   arm.classList.toggle('armed', state.armed);
   label.textContent = state.armed ? 'HOLD TO DISARM' : 'HOLD TO ARM';
 
-  // Interlocks: don't offer what the vehicle can't do right now.
+  // Interlocks: don't offer what the vehicle can't do right now — and say
+  // why, because a greyed-out button with no reason is indistinguishable
+  // from a broken one.
   const airborne = state.alt_agl > 1.5;
-  document.getElementById('btn-takeoff').disabled = !state.armed || airborne;
+  const takeoff = document.getElementById('btn-takeoff');
+  takeoff.disabled = !state.armed || airborne;
+  takeoff.title = !owned ? 'Claim control first'
+                : !state.armed ? 'Arm first'
+                : airborne ? `Already airborne (${state.alt_agl.toFixed(0)}m AGL)`
+                : 'Take off to 30m';
+  takeoff.textContent = airborne && state.armed ? 'In flight' : 'Takeoff';
 
   const pre = document.getElementById('prearm');
   if (state.armed) {

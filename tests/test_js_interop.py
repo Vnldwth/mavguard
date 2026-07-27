@@ -69,3 +69,23 @@ def test_web_mercator_projection_matches_reference():
     assert not failures, "; ".join(
         f"{r['name']}: {r.get('detail', '')}" for r in failures)
     assert len(results) >= 25
+
+
+UI_LOGIC = Path(__file__).parent / "js" / "ui_logic.js"
+
+
+def test_ui_logic_against_a_stub_dom():
+    """The half the protocol tests can't see.
+
+    A backend that answers correctly and a UI that stays locked look
+    identical to whoever is trying to fly — which is exactly how a working
+    claim looked broken. This drives the real functions out of index.html.
+    """
+    out = subprocess.run(["node", str(UI_LOGIC)], capture_output=True,
+                         timeout=90)
+    assert out.returncode == 0, out.stderr.decode()[:1500]
+    results = json.loads(out.stdout.decode().strip().splitlines()[-1])
+    failures = [r for r in results if not r["pass"]]
+    assert not failures, "; ".join(
+        f"{r['name']}: {r.get('detail', '')}" for r in failures)
+    assert len(results) >= 25
