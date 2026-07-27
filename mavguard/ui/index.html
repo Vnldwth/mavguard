@@ -67,7 +67,8 @@ html,body{height:100%;font-family:var(--font);background:var(--bg);color:var(--t
 .tile-status:empty{display:none}
 
 /* Map */
-.map-canvas{width:100%;height:100%;background:#0d1117}
+.map-canvas{width:100%;height:100%;background:#0d1117;touch-action:none;
+  user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
 .map-overlay{position:absolute;bottom:12px;left:12px;background:rgba(17,24,39,0.9);border:1px solid var(--border);border-radius:6px;padding:8px 12px;font-family:var(--mono);font-size:11px;color:var(--text2);backdrop-filter:blur(8px)}
 
 /* Control panel */
@@ -193,6 +194,14 @@ html,body{height:100%;font-family:var(--font);background:var(--bg);color:var(--t
 .param-name{flex:1;font-family:var(--mono);font-size:10px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text2)}
 .param-val{width:80px;font-family:var(--mono);font-size:10px;padding:2px 4px;background:var(--bg);border:1px solid var(--border);border-radius:3px;color:var(--text);font-variant-numeric:tabular-nums}
 .map-canvas.adding{cursor:crosshair}
+/* Long-press feedback: a ring that closes over the hold duration, so the
+   gesture is visible before it commits rather than firing out of nowhere. */
+.press-ring{position:absolute;width:54px;height:54px;margin:-27px 0 0 -27px;
+  border-radius:50%;border:2px solid var(--purple);opacity:0;pointer-events:none;
+  transform:scale(0.35);transition:none;z-index:5}
+.press-ring.active{opacity:0.9;transform:scale(1);
+  transition:transform var(--hold) linear, opacity 120ms ease}
+.press-ring.fired{opacity:0;transform:scale(1.5);transition:all 200ms ease-out}
 
 /* Identity */
 .ident{display:flex;align-items:center;gap:8px;background:var(--surface2);border:1px solid var(--border);border-radius:5px;padding:7px 9px}
@@ -294,6 +303,7 @@ html,body{height:100%;font-family:var(--font);background:var(--bg);color:var(--t
 
   <div class="map-area">
     <canvas class="map-canvas" id="map"></canvas>
+    <div class="press-ring" id="press-ring"></div>
     <div class="layer-switch">
       <button class="layer-btn" data-layer="satellite" onclick="setTileLayer('satellite')">Satellite</button>
       <button class="layer-btn" data-layer="street" onclick="setTileLayer('street')">Street</button>
@@ -1538,7 +1548,8 @@ function renderMission() {
   document.getElementById('mission-count').textContent =
     mission.length ? `${mission.length} item${mission.length === 1 ? '' : 's'}` : 'empty';
   if (!mission.length) {
-    el.innerHTML = '<div class="empty-note">No waypoints.<br>Click the map to add one.</div>';
+    el.innerHTML = '<div class="empty-note">No waypoints.<br>'
+      + 'Long-press the map to drop one.</div>';
     return;
   }
   el.innerHTML = mission.map((it, i) => `<div class="wp-row">
@@ -2224,6 +2235,76 @@ mapCanvas.addEventListener('click', e => {
                                           e.clientY - rect.top);
   addWaypoint(lat, lon);
 });
+
+// --- Long-press to drop a waypoint ---
+//
+// Works with a mouse or a finger, and needs no mode to be armed first.
+// Dropping a point is local planning: it edits the same list you can already
+// type into, and nothing reaches the aircraft until Upload — which does
+// require owning it.
+//
+// A press that moves is a pan, not a placement, so movement cancels.
+
+const LONG_PRESS_MS = 550;
+const PRESS_SLOP_PX = 12;
+let pressTimer = null, pressAt = null, pressFired = false;
+
+function pressPoint(e) {
+  const rect = mapCanvas.getBoundingClientRect();
+  const src = e.touches ? e.touches[0] : e;
+  return {x: src.clientX - rect.left, y: src.clientY - rect.top};
+}
+
+function beginPress(e) {
+  if (!mapProjection || addingWaypoints) return;   // toggle mode handles taps
+  if (e.button !== undefined && e.button !== 0) return;   // left button only
+  pressAt = pressPoint(e);
+  pressFired = false;
+
+  const ring = document.getElementById('press-ring');
+  ring.style.left = pressAt.x + 'px';
+  ring.style.top = pressAt.y + 'px';
+  ring.style.setProperty('--hold', LONG_PRESS_MS + 'ms');
+  ring.className = 'press-ring';
+  void ring.offsetWidth;               // restart the transition
+  ring.classList.add('active');
+
+  pressTimer = setTimeout(() => {
+    pressTimer = null;
+    pressFired = true;
+    const {lat, lon} = mapProjection.invert(pressAt.x, pressAt.y);
+    addWaypoint(lat, lon);
+    ring.className = 'press-ring fired';
+    // A drop you can feel, on a phone in the field with gloves on.
+    if (navigator.vibrate) navigator.vibrate(25);
+    logEvent(`Waypoint ${mission.length} at ${lat.toFixed(5)}, ${lon.toFixed(5)}`);
+  }, LONG_PRESS_MS);
+}
+
+function movePress(e) {
+  if (!pressAt || !pressTimer) return;
+  const p = pressPoint(e);
+  if (Math.hypot(p.x - pressAt.x, p.y - pressAt.y) > PRESS_SLOP_PX) cancelPress();
+}
+
+function cancelPress() {
+  if (pressTimer) { clearTimeout(pressTimer); pressTimer = null; }
+  pressAt = null;
+  const ring = document.getElementById('press-ring');
+  if (!pressFired) ring.className = 'press-ring';
+}
+
+mapCanvas.addEventListener('mousedown', beginPress);
+mapCanvas.addEventListener('mousemove', movePress);
+mapCanvas.addEventListener('mouseup', cancelPress);
+mapCanvas.addEventListener('mouseleave', cancelPress);
+mapCanvas.addEventListener('touchstart', e => { e.preventDefault(); beginPress(e); },
+                           {passive: false});
+mapCanvas.addEventListener('touchmove', movePress, {passive: true});
+mapCanvas.addEventListener('touchend', cancelPress);
+mapCanvas.addEventListener('touchcancel', cancelPress);
+// Suppress the OS menu so a long press is ours.
+mapCanvas.addEventListener('contextmenu', e => e.preventDefault());
 
 // Map zoom
 mapCanvas.addEventListener('wheel', e => {

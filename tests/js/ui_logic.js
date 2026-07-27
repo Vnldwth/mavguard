@@ -23,8 +23,12 @@ const ids = [...html.matchAll(/id="([^"]+)"/g)].map(m => m[1]);
 function makeEl(id) {
   return {
     id, _cls: '', textContent: '', innerHTML: '', value: '',
-    hidden: false, disabled: false, checked: false,
-    style: {}, dataset: {}, children: [], scrollTop: 0, scrollHeight: 0,
+    hidden: false, disabled: false, checked: false, title: '',
+    offsetWidth: 0, offsetHeight: 0,
+    style: {_p: {}, setProperty(k, v) { this._p[k] = v; },
+            getPropertyValue(k) { return this._p[k] ?? ''; },
+            removeProperty(k) { delete this._p[k]; }},
+    dataset: {}, children: [], scrollTop: 0, scrollHeight: 0,
     get className() { return this._cls; },
     set className(v) { this._cls = v; },
     classList: {
@@ -57,13 +61,19 @@ const modeButtons = [...html.matchAll(/data-mode="(\d+)"/g)].map(m => {
   return el;
 });
 
+const canvasHandlers = {};
 const canvasStub = {
   width: 0, height: 0, style: {}, classList: makeEl('c').classList,
   parentElement: {getBoundingClientRect: () => ({width: 800, height: 600})},
   getContext: () => new Proxy({}, {get: () => () => {}}),
-  addEventListener() {},
+  addEventListener(type, fn) { (canvasHandlers[type] ||= []).push(fn); },
   getBoundingClientRect() { return {width: 800, height: 600, left: 0, top: 0}; },
 };
+function fireCanvas(type, ev = {}) {
+  (canvasHandlers[type] || []).forEach(fn => fn({
+    preventDefault() {}, button: 0, clientX: 0, clientY: 0, ...ev,
+  }));
+}
 canvasStub.classList._o = makeEl('c');
 registry['map'] = canvasStub;
 
@@ -151,6 +161,8 @@ const UI = new Function(body + `
     get state(){return state},
     get wsCtrl(){return wsCtrl}, set wsCtrl(v){wsCtrl=v},
     get wsMav(){return wsMav}, set wsMav(v){wsMav=v},
+    get mission(){return mission}, set mission(v){mission=v},
+    drawMap, addWaypoint,
     handleControlMsg, iOwnVehicle, updateDeck, enableButtons, renderRole,
     setMode, doTakeoff, sendCtrl, updateOwnershipUI,
   };
@@ -361,6 +373,65 @@ UI.renderRoster();
 ok('a silent vehicle is called out', /no telemetry|silent/i.test(listHtml()),
    listHtml().slice(0, 200));
 
-console.log(JSON.stringify(out));
-// The page sets a session-expiry interval that would keep node alive.
-process.exit(0);
+// 13. Long-press to drop a waypoint.
+UI.appMode = 'hub';
+UI.state.lat = 33.4445; UI.state.lon = -117.5843;
+UI.mission = [];
+UI.drawMap();                       // establishes the projection
+
+const wpBefore = UI.mission.length;
+fireCanvas('mousedown', {clientX: 400, clientY: 300});
+ok('a press alone drops nothing yet', UI.mission.length === wpBefore,
+   `mission=${UI.mission.length}`);
+fireCanvas('mouseup', {});   // release, or the hold would fire later
+
+// Movement means the user is panning, not placing.
+fireCanvas('mousedown', {clientX: 400, clientY: 300});
+fireCanvas('mousemove', {clientX: 460, clientY: 340});
+fireCanvas('mouseup', {});
+ok('a press that moves does not drop a point', UI.mission.length === wpBefore,
+   `mission=${UI.mission.length}`);
+
+// Releasing early cancels.
+fireCanvas('mousedown', {clientX: 400, clientY: 300});
+fireCanvas('mouseup', {});
+ok('a short press does not drop a point', UI.mission.length === wpBefore);
+
+ok('the canvas suppresses the OS context menu',
+   (canvasHandlers['contextmenu'] || []).length > 0);
+ok('touch is wired as well as mouse',
+   (canvasHandlers['touchstart'] || []).length > 0 &&
+   (canvasHandlers['touchend'] || []).length > 0);
+
+// The positive case needs the hold to actually elapse.
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+(async () => {
+  UI.mission = [];
+  fireCanvas('mousedown', {clientX: 400, clientY: 300});
+  await sleep(750);
+  ok('a completed long-press drops a waypoint', UI.mission.length === 1,
+     `mission=${UI.mission.length}`);
+  if (UI.mission.length) {
+    const wp = UI.mission[0];
+    ok('the waypoint lands near the vehicle',
+       Math.abs(wp.lat - 33.4445) < 0.05 && Math.abs(wp.lon + 117.5843) < 0.05,
+       `${wp.lat}, ${wp.lon}`);
+    ok('the waypoint defaults to NAV_WAYPOINT with an altitude',
+       wp.command === 16 && wp.alt > 0, `cmd=${wp.command} alt=${wp.alt}`);
+  }
+
+  // A second hold appends rather than replacing.
+  fireCanvas('mousedown', {clientX: 500, clientY: 350});
+  await sleep(750);
+  ok('holds accumulate into a plan', UI.mission.length === 2,
+     `mission=${UI.mission.length}`);
+
+  // Releasing after it has fired must not drop a second one.
+  fireCanvas('mouseup', {});
+  ok('releasing after the drop adds nothing more', UI.mission.length === 2);
+
+  console.log(JSON.stringify(out));
+  // The page sets a session-expiry interval that would keep node alive.
+  process.exit(0);
+})();
