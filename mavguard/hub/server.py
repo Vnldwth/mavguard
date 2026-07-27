@@ -32,7 +32,8 @@ from mavguard.hub.logstore import LogConfig, LogStore
 from mavguard.hub.registry import DeviceRegistry
 from mavguard.hub.session import DeviceSession, LinkState
 from mavguard.hub.tiles import (
-    USER_AGENT, TileCache, TileConfig, validate as validate_tile)
+    USER_AGENT, TileCache, TileConfig, content_type_of,
+    validate as validate_tile)
 
 log = logging.getLogger(__name__)
 
@@ -250,7 +251,8 @@ class Hub:
 
         cached = self._tiles.read(layer, z, x, y)
         if cached is not None:
-            return web.Response(body=cached, content_type="image/png",
+            return web.Response(body=cached,
+                                content_type=content_type_of(cached),
                                 headers={**headers, "X-Tile-Cache": "hit"})
 
         url = cfg.layers[layer].format(z=z, x=x, y=y)
@@ -266,7 +268,7 @@ class Hub:
             return web.Response(status=404, text="tile unreachable")
 
         self._tiles.write(layer, z, x, y, data)
-        return web.Response(body=data, content_type="image/png",
+        return web.Response(body=data, content_type=content_type_of(data),
                             headers={**headers, "X-Tile-Cache": "miss"})
 
     # ── hub control channel ──────────────────────────────────────

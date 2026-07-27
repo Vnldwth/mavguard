@@ -31,6 +31,20 @@ LAYERS: dict[str, str] = {
 }
 
 MAX_ZOOM = 22
+
+# Providers disagree: ESRI World Imagery serves JPEG, OSM serves PNG. Sniffing
+# the bytes beats trusting the URL extension or hardcoding one — a tile stored
+# as .png that is actually JPEG misleads anyone inspecting or pre-seeding the
+# cache, even though browsers sniff and render it anyway.
+def content_type_of(data: bytes) -> str:
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if data[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return "application/octet-stream"
+
 USER_AGENT = "mavguard-hub/0.1 (+https://github.com/mavguard)"
 _SAFE_LAYER = re.compile(r"^[a-z0-9_-]{1,32}$")
 
@@ -53,7 +67,7 @@ class TileCache:
         self._inflight: dict[str, asyncio.Future] = {}
 
     def path_for(self, layer: str, z: int, x: int, y: int) -> Path:
-        return self._root / layer / str(z) / str(x) / f"{y}.png"
+        return self._root / layer / str(z) / str(x) / f"{y}.tile"
 
     def read(self, layer: str, z: int, x: int, y: int) -> bytes | None:
         path = self.path_for(layer, z, x, y)
@@ -75,7 +89,7 @@ class TileCache:
     def size_mb(self) -> float:
         if not self._root.exists():
             return 0.0
-        total = sum(f.stat().st_size for f in self._root.rglob("*.png")
+        total = sum(f.stat().st_size for f in self._root.rglob("*.tile")
                     if f.is_file())
         return total / (1024 * 1024)
 
@@ -85,7 +99,7 @@ class TileCache:
         if cap <= 0 or not self._root.exists():
             return 0
         files = [(f.stat().st_atime, f.stat().st_size, f)
-                 for f in self._root.rglob("*.png") if f.is_file()]
+                 for f in self._root.rglob("*.tile") if f.is_file()]
         total = sum(s for _, s, _ in files)
         limit = cap * 1024 * 1024
         if total <= limit:

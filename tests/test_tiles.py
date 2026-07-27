@@ -10,7 +10,8 @@ from __future__ import annotations
 
 import pytest
 
-from mavguard.hub.tiles import LAYERS, MAX_ZOOM, TileCache, TileConfig, validate
+from mavguard.hub.tiles import (
+    LAYERS, MAX_ZOOM, TileCache, TileConfig, content_type_of, validate)
 
 aiohttp = pytest.importorskip("aiohttp")
 
@@ -74,7 +75,7 @@ class TestCache:
     def test_path_layout_is_predictable(self, cache):
         """Hand-inspectable and rsync-able, so a field kit can be pre-seeded."""
         p = cache.path_for("satellite", 12, 345, 678)
-        assert p.parts[-4:] == ("satellite", "12", "345", "678.png")
+        assert p.parts[-4:] == ("satellite", "12", "345", "678.tile")
 
     def test_write_leaves_no_temp_files(self, cache, config):
         cache.write("satellite", 10, 1, 1, b"x")
@@ -231,3 +232,23 @@ class TestHubConfigLoading:
         cfg = load_hub_config(path)
         assert cfg.tiles.enabled is False
         assert cfg.tiles.cache_max_mb == 64
+
+
+class TestContentType:
+    """Providers disagree on format — ESRI World Imagery serves JPEG, OSM
+    PNG — so the response type is sniffed from the bytes."""
+
+    def test_png(self):
+        assert content_type_of(b"\x89PNG\r\n\x1a\n" + b"rest") == "image/png"
+
+    def test_jpeg(self):
+        assert content_type_of(b"\xff\xd8\xff\xe0" + b"rest") == "image/jpeg"
+
+    def test_webp(self):
+        assert content_type_of(b"RIFF" + b"\x00" * 4 + b"WEBP") == "image/webp"
+
+    def test_unknown_is_not_claimed_as_an_image(self):
+        assert content_type_of(b"<html>not a tile") == "application/octet-stream"
+
+    def test_empty_does_not_raise(self):
+        assert content_type_of(b"") == "application/octet-stream"
