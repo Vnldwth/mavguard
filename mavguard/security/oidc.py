@@ -59,13 +59,21 @@ def _make_jwks_client(uri: str, cache_ttl: int):
     return PyJWKClient(uri)
 
 
-def discover_jwks_uri(issuer: str, timeout: int = DISCOVERY_TIMEOUT) -> str | None:
-    """Resolve the JWKS URI from the provider's discovery document.
+def discover(issuer: str, timeout: int = DISCOVERY_TIMEOUT) -> dict | None:
+    """Fetch the provider's OIDC discovery document.
 
-    Providers disagree on the path — Keycloak serves
+    Two things must come from here rather than be guessed:
+
+    `jwks_uri` — providers disagree on the path. Keycloak serves
     `{issuer}/protocol/openid-connect/certs`, Authentik `{issuer}jwks/`.
-    Guessing gets it wrong silently: every token fails to validate and every
-    operator quietly becomes an observer. Ask the provider instead.
+
+    `issuer` — the exact string the provider stamps into the `iss` claim,
+    trailing slash and all. Normalising it locally (say, rstrip("/")) makes
+    validation reject every genuine token, because `iss` still carries the
+    slash. The provider is the authority on its own name.
+
+    Both failures look identical in production: a successful login with no
+    authority.
     """
     url = issuer.rstrip("/") + "/" + DISCOVERY_SUFFIX
     try:
@@ -75,11 +83,15 @@ def discover_jwks_uri(issuer: str, timeout: int = DISCOVERY_TIMEOUT) -> str | No
         log.warning("OIDC: discovery failed at %s (%s)", url, e)
         return None
 
-    jwks_uri = doc.get("jwks_uri")
-    if not jwks_uri:
+    if not doc.get("jwks_uri"):
         log.warning("OIDC: discovery document at %s has no jwks_uri", url)
         return None
-    return jwks_uri
+    return doc
+
+
+def discover_jwks_uri(issuer: str, timeout: int = DISCOVERY_TIMEOUT) -> str | None:
+    doc = discover(issuer, timeout)
+    return doc.get("jwks_uri") if doc else None
 
 
 class OidcSecurity(SecurityPlugin):
@@ -98,7 +110,10 @@ class OidcSecurity(SecurityPlugin):
             raise RuntimeError(
                 "PyJWT is required for OIDC security: pip install 'mavguard[oidc]'")
 
-        self._issuer = issuer.rstrip("/")
+        # Kept verbatim — the `iss` claim must match byte for byte, and
+        # providers do include the trailing slash. Discovery overrides this
+        # with the provider's own answer when it is reachable.
+        self._issuer = issuer
         self._audience = audience
         self._pilot_groups = set(pilot_groups or [])
         self._payload_op_groups = set(payload_op_groups or [])
@@ -113,12 +128,10 @@ class OidcSecurity(SecurityPlugin):
             self._public_key = Path(public_key_file).read_text()
             log.info("OIDC: using static public key from %s", public_key_file)
         else:
-            self._jwks_uri = discover_jwks_uri(self._issuer)
-            if self._jwks_uri:
-                self._jwks_client = _make_jwks_client(self._jwks_uri,
-                                                      jwks_cache_ttl)
-                log.info("OIDC: JWKS from %s (ttl=%ds)", self._jwks_uri,
-                         jwks_cache_ttl)
+            doc = discover(self._issuer)
+            if doc:
+                self._apply_discovery(doc, jwks_cache_ttl)
+                self._jwks_uri = doc["jwks_uri"]
             elif require_discovery:
                 raise RuntimeError(
                     f"OIDC discovery failed for issuer {self._issuer!r} and "
@@ -203,16 +216,24 @@ class OidcSecurity(SecurityPlugin):
 
     # ── token validation ─────────────────────────────────────────
 
+    def _apply_discovery(self, doc: dict, cache_ttl: int) -> None:
+        self._jwks_client = _make_jwks_client(doc["jwks_uri"], cache_ttl)
+        discovered_issuer = doc.get("issuer")
+        if discovered_issuer and discovered_issuer != self._issuer:
+            log.info("OIDC: issuer corrected by discovery: %r -> %r",
+                     self._issuer, discovered_issuer)
+            self._issuer = discovered_issuer
+        log.info("OIDC: JWKS from %s (ttl=%ds)", doc["jwks_uri"], cache_ttl)
+
     def _signing_key_for(self, token: str):
         if self._jwks_client is None:
             # Discovery failed at startup — try again now that we may have a
             # network. Costs one HTTP round trip per auth until it works.
-            self._jwks_uri = discover_jwks_uri(self._issuer)
-            if not self._jwks_uri:
+            doc = discover(self._issuer)
+            if not doc:
                 return None
-            self._jwks_client = _make_jwks_client(self._jwks_uri,
-                                                  self._jwks_cache_ttl)
-            log.info("OIDC: discovery recovered, JWKS from %s", self._jwks_uri)
+            self._apply_discovery(doc, self._jwks_cache_ttl)
+            self._jwks_uri = doc["jwks_uri"]
         return self._jwks_client.get_signing_key_from_jwt(token).key
 
     def _validate_token(self, token: str) -> dict | None:

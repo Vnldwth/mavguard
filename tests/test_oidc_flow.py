@@ -24,7 +24,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 
 from mavguard.config import MavguardConfig, OidcSecurityConfig, load_config
 from mavguard.filtering import Role
-from mavguard.security.oidc import OidcSecurity, discover_jwks_uri
+from mavguard.security.oidc import OidcSecurity, discover, discover_jwks_uri
 
 ISSUER = "https://auth.example.test/application/o/mavguard"
 CLIENT_ID = "test-client-id"
@@ -330,3 +330,55 @@ class TestHubAuthInfo:
         path = tmp_path / "hub.toml"
         path.write_text("[hub]\nport = 5801\n")
         assert load_hub_config(path).auth.required is False
+
+
+class TestIssuerExactness:
+    """The `iss` claim must match byte for byte. Normalising it locally —
+    rstrip("/"), say — rejects every genuine Authentik token, because
+    Authentik's issuer ends in a slash and its tokens say so."""
+
+    def test_configured_issuer_is_not_normalised(self, keys):
+        sec = OidcSecurity(issuer=ISSUER + "/", audience=CLIENT_ID,
+                           public_key_file=keys["file"])
+        assert sec._issuer == ISSUER + "/"
+
+    @pytest.mark.asyncio
+    async def test_trailing_slash_issuer_validates(self, keys):
+        """Configured with a trailing slash, token carries a trailing slash."""
+        sec = OidcSecurity(issuer=ISSUER + "/", audience=CLIENT_ID,
+                           pilot_groups=["mavguard-pilots"],
+                           public_key_file=keys["file"])
+        tok = token(keys, groups=["mavguard-pilots"], iss=ISSUER + "/")
+        assert await sec.authenticate("c1", {"token": tok}) is True
+        assert sec.get_role_for_client("c1") == Role.PILOT
+
+    @pytest.mark.asyncio
+    async def test_slash_mismatch_still_rejected(self, keys):
+        """Being exact cuts both ways — a differing issuer is still wrong."""
+        sec = OidcSecurity(issuer=ISSUER + "/", audience=CLIENT_ID,
+                           pilot_groups=["mavguard-pilots"],
+                           public_key_file=keys["file"])
+        assert await sec.authenticate(
+            "c1", {"token": token(keys, groups=["mavguard-pilots"], iss=ISSUER)}
+        ) is False
+
+    def test_discovery_corrects_a_misconfigured_issuer(self):
+        """Discovery is authoritative: a config missing the slash gets fixed
+        rather than silently failing every token."""
+        doc = json.dumps({"issuer": ISSUER + "/",
+                          "jwks_uri": f"{ISSUER}/jwks/"}).encode()
+        with patch("urllib.request.urlopen", return_value=_fake_urlopen(doc)):
+            sec = OidcSecurity(issuer=ISSUER, audience=CLIENT_ID)
+        assert sec._issuer == ISSUER + "/"
+
+    def test_discovery_url_never_doubles_the_slash(self):
+        seen = {}
+
+        def capture(url, timeout=None):
+            seen["url"] = url
+            return _fake_urlopen(json.dumps(
+                {"issuer": ISSUER, "jwks_uri": "x"}).encode())
+
+        with patch("urllib.request.urlopen", side_effect=capture):
+            discover(ISSUER + "/")
+        assert "//.well-known" not in seen["url"]
