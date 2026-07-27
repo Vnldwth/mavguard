@@ -181,10 +181,29 @@ mavguard-hub --bind 127.0.0.1 \
 
 or skip the hub and use direct mode against the aircraft's own broker.
 
-> **The hub has no authentication of its own.** It expects to sit behind a
-> reverse-proxy auth gate (here: Pangolin + Authentik). Anyone who can reach
-> it can add devices and command aircraft. Bind it to loopback or a trusted
-> interface, and set `allow_device_edit = false` for a shared read-only view.
+> **The hub does not authorize.** It relays; each vehicle's broker decides.
+> With the broker on `security.tier = "oidc"`, a browser signs in against the
+> identity provider and presents its token to the *vehicle*, which verifies
+> the signature itself — so the hub cannot assert a role it wasn't given, and
+> a compromised hub cannot grant authority. What the hub *can* do is add and
+> remove devices, so put it behind an auth gate anyway and set
+> `allow_device_edit = false` for a shared read-only view.
+
+### Identity through the relay
+
+A browser that names itself (`/device/<id>/mavlink?client_id=…`) gets a
+dedicated connection to the device's WebSocket endpoint carrying that name.
+That is what makes per-user roles work through the hub.
+
+It matters because the alternative is silent: without it, every browser
+arrives at the device on the hub's one shared socket, indistinguishable, and
+the device attaches the default role to all of them. Under OIDC that denies
+everyone — safe, but it looks like a broken product rather than a policy.
+
+Devices therefore carry a `ws_port` (default 5780) alongside their TCP port.
+Raw TCP can't do this: it gives a client no way to name itself. A browser
+that doesn't name itself still shares the session, which is correct for a
+read-only view and is logged as carrying no identity.
 
 ---
 
