@@ -27,7 +27,11 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 
 COPY --from=build /dist/*.whl /tmp/
-RUN pip install --no-cache-dir /tmp/*.whl[all] && rm -f /tmp/*.whl
+# Resolve the wheel to a real filename before appending the extras: in a glob,
+# `[all]` is a character class, so `/tmp/*.whl[all]` matches nothing.
+RUN WHEEL="$(ls /tmp/mavguard-*.whl)" \
+ && pip install --no-cache-dir "${WHEEL}[all]" \
+ && rm -f /tmp/*.whl
 
 # Run unprivileged. The hub writes its registry and logs to /var/lib, so that
 # is the one path this user must own.
