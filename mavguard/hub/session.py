@@ -247,9 +247,32 @@ class AgentSession(DeviceSession):
 
     def __init__(self, device: Device, device_log: DeviceLog,
                  send: Callable[[bytes], Awaitable[bool]],
+                 send_text: Callable[[dict], Awaitable[bool]] | None = None,
                  on_change: Callable[[str], Awaitable[None]] | None = None):
         super().__init__(device, device_log, on_change)
         self._send_upstream = send
+        self._send_text = send_text
+        self.has_authority = False
+        # Browsers attached to this device, so the agent's broker can address
+        # them individually — a denial has to reach the client it denied.
+        self.mav_clients: dict[str, object] = {}
+        self.control_clients: dict[str, object] = {}
+
+    async def send_text(self, msg: dict) -> bool:
+        if self._send_text is None:
+            return False
+        return await self._send_text(msg)
+
+    async def send_to_client(self, client_id: str, data: bytes) -> bool:
+        """A command from one browser, tagged so the broker can judge it."""
+        from mavguard.router.bridge import encode
+
+        if not self._running:
+            return False
+        try:
+            return await self._send_upstream(encode(data, client_id))
+        except Exception:  # noqa: BLE001
+            return False
 
     async def start(self) -> None:
         """Attach an already-connected agent."""
@@ -277,12 +300,30 @@ class AgentSession(DeviceSession):
         """MAVLink arriving from the agent. Same path as a dialled link."""
         self._ingest(data)
 
+    def feed_framed(self, frame: bytes) -> tuple[str | None, bytes]:
+        """Agent frames carry an optional target. Broadcast goes to every
+        watcher; a targeted frame — a COMMAND_ACK denial, say — goes only to
+        the client it concerns."""
+        from mavguard.router.bridge import decode
+
+        client_id, data = decode(frame)
+        if not data:
+            return None, b""
+        if client_id is None:
+            self._ingest(data)          # telemetry: decode, log, fan out
+        else:
+            # Still worth accounting, but it is not this vehicle's telemetry.
+            self.bytes_rx += len(data)
+        return client_id, data
+
     async def send(self, data: bytes) -> bool:
         """Commands going back out to the vehicle, via the agent."""
+        from mavguard.router.bridge import encode
+
         if not self._running:
             return False
         try:
-            ok = await self._send_upstream(data)
+            ok = await self._send_upstream(encode(data))
         except Exception:  # noqa: BLE001 — a dead agent is not a hub failure
             return False
         if ok:

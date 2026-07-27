@@ -9,12 +9,15 @@ and the ways it should refuse.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import struct
 
 import pytest
+import pytest_asyncio
 
 from mavguard.hub.logstore import LogConfig
 from mavguard.hub.registry import Device, DeviceRegistry
+from mavguard.router.bridge import decode, encode
 from mavguard.router.sources import (
     TcpSource, UdpSource, build_source,
 )
@@ -312,7 +315,11 @@ class TestAgentRelay:
 
                     msg = await asyncio.wait_for(agent.receive(), timeout=5)
                     assert msg.type == aiohttp.WSMsgType.BINARY
-                    assert struct.unpack_from("<H", msg.data, 10 + 28)[0] == 400
+                    # Frames to an agent are tagged so its broker can judge
+                    # them; an untagged one is a command nobody can attribute.
+                    client_id, data = decode(msg.data)
+                    assert client_id is None      # broadcast, from the hub itself
+                    assert struct.unpack_from("<H", data, 10 + 28)[0] == 400
         finally:
             await hub.stop()
 
@@ -482,12 +489,25 @@ class TestAgentCommandGating:
 
                     async with http.ws_connect(
                             f"http://127.0.0.1:{hub_config.port}"
-                            "/device/guarded/mavlink") as browser:
+                            "/device/guarded/mavlink?client_id=op-1") as browser:
                         payload = struct.pack("<7f", 1, 0, 0, 0, 0, 0, 0) + \
                             struct.pack("<HBBB", 400, 1, 1, 0)
                         await browser.send_bytes(build_v2_frame(76, payload))
-                        msg = await asyncio.wait_for(agent.receive(), timeout=5)
-                        assert msg.type == aiohttp.WSMsgType.BINARY
+
+                        # Skip the client_open notice, then take the command.
+                        cmd = None
+                        for _ in range(4):
+                            msg = await asyncio.wait_for(agent.receive(), timeout=5)
+                            if msg.type == aiohttp.WSMsgType.BINARY:
+                                cmd = msg.data
+                                break
+                        assert cmd is not None
+                        client_id, data = decode(cmd)
+                        # Tagged with who sent it: the agent's broker gates
+                        # per client, and an unattributed command can't be
+                        # judged against a role or an ownership claim.
+                        assert client_id == "op-1"
+                        assert struct.unpack_from("<H", data, 10 + 28)[0] == 400
 
             # The agent, not the hub, is what gates it — the hub only decides
             # whether a gate exists at all.
@@ -525,3 +545,146 @@ class TestAgentCommandGating:
         finally:
             await hub.stop()
             await sim.stop()
+
+
+class TestRouterEnforcesAuthority:
+    """The point of moving the broker into the router: a vehicle the hub
+    cannot reach still has both gates, decided beside the aircraft rather
+    than in the middle."""
+
+    @pytest_asyncio.fixture
+    async def rig(self, hub_config, unused_tcp_port, tmp_path):
+        """Sim ← router (with a broker) → hub."""
+        sim = SimulatedFC(port=unused_tcp_port, bind="127.0.0.1")
+        await sim.start()
+        hub = Hub(hub_config)
+        await hub.start()
+
+        router = Router(RouterConfig(
+            hub_url=f"http://127.0.0.1:{hub_config.port}",
+            name="Guarded kit",
+            source=f"tcp:127.0.0.1:{unused_tcp_port}",
+            trust_local=True,      # minimal tier, everyone a pilot
+        ))
+        task = asyncio.create_task(router.run())
+        assert await wait_for(lambda: "guarded-kit" in hub._sessions, 10)
+        assert await wait_for(
+            lambda: hub._sessions["guarded-kit"].has_authority, 5)
+
+        yield {"sim": sim, "hub": hub, "router": router,
+               "port": hub_config.port}
+
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        await router.stop()
+        await hub.stop()
+        await sim.stop()
+
+    @pytest.mark.asyncio
+    async def test_hub_reports_commands_are_relayable(self, rig):
+        entry = next(d for d in rig["hub"]._roster_message()["devices"]
+                     if d["id"] == "guarded-kit")
+        assert entry["session"]["command_relay"] is True
+
+    @pytest.mark.asyncio
+    async def test_claim_is_answered_by_the_router(self, rig):
+        """Ownership is decided out at the vehicle; the hub only carries the
+        conversation."""
+        base = f"http://127.0.0.1:{rig['port']}/device/guarded-kit"
+        async with aiohttp.ClientSession() as http:
+            async with http.ws_connect(f"{base}/control") as ctl:
+                await ctl.send_json({"op": "identify", "client_id": "op-1",
+                                     "name": "Operator"})
+                ack = await asyncio.wait_for(ctl.receive_json(), timeout=10)
+                assert ack["result"] == "ok"
+
+                await ctl.send_json({"op": "claim"})
+                ack = await asyncio.wait_for(ctl.receive_json(), timeout=10)
+                assert ack["result"] == "ok"
+                assert ack["owner"] == "op-1"
+
+                # And the router's own engine says so.
+                assert rig["router"]._broker._ownership.owner_id == "op-1"
+
+    @pytest.mark.asyncio
+    async def test_a_second_operator_cannot_claim_while_owned(self, rig):
+        base = f"http://127.0.0.1:{rig['port']}/device/guarded-kit"
+        async with aiohttp.ClientSession() as http:
+            async with http.ws_connect(f"{base}/control") as a:
+                await a.send_json({"op": "identify", "client_id": "op-1",
+                                   "name": "A"})
+                await asyncio.wait_for(a.receive_json(), timeout=10)
+                await a.send_json({"op": "claim"})
+                assert (await asyncio.wait_for(a.receive_json(), timeout=10))["result"] == "ok"
+
+                async with http.ws_connect(f"{base}/control") as b:
+                    await b.send_json({"op": "identify", "client_id": "op-2",
+                                       "name": "B"})
+                    await asyncio.wait_for(b.receive_json(), timeout=10)
+                    await b.send_json({"op": "claim"})
+                    ack = await asyncio.wait_for(b.receive_json(), timeout=10)
+                    assert ack["result"] == "denied"
+
+    @pytest.mark.asyncio
+    async def test_owner_commands_reach_the_vehicle(self, rig):
+        base = f"http://127.0.0.1:{rig['port']}/device/guarded-kit"
+        async with aiohttp.ClientSession() as http:
+            mav = await http.ws_connect(f"{base}/mavlink?client_id=op-1")
+            async with http.ws_connect(f"{base}/control") as ctl:
+                await ctl.send_json({"op": "identify", "client_id": "op-1",
+                                     "name": "Operator"})
+                await asyncio.wait_for(ctl.receive_json(), timeout=10)
+                await ctl.send_json({"op": "claim"})
+                await asyncio.wait_for(ctl.receive_json(), timeout=10)
+
+                payload = struct.pack("<7f", 1, 0, 0, 0, 0, 0, 0) + \
+                    struct.pack("<HBBB", 400, 1, 1, 0)
+                await mav.send_bytes(build_v2_frame(76, payload))
+                assert await wait_for(lambda: rig["sim"]._state.armed, 10)
+            await mav.close()
+
+    @pytest.mark.asyncio
+    async def test_a_non_owner_command_never_reaches_the_vehicle(self, rig):
+        """The regression that mattered: an unauthorised client disarmed an
+        aircraft through the hub because nothing out there could refuse it."""
+        base = f"http://127.0.0.1:{rig['port']}/device/guarded-kit"
+        async with aiohttp.ClientSession() as http:
+            owner_mav = await http.ws_connect(f"{base}/mavlink?client_id=op-1")
+            async with http.ws_connect(f"{base}/control") as ctl:
+                await ctl.send_json({"op": "identify", "client_id": "op-1",
+                                     "name": "Owner"})
+                await asyncio.wait_for(ctl.receive_json(), timeout=10)
+                await ctl.send_json({"op": "claim"})
+                await asyncio.wait_for(ctl.receive_json(), timeout=10)
+
+                payload = struct.pack("<7f", 1, 0, 0, 0, 0, 0, 0) + \
+                    struct.pack("<HBBB", 400, 1, 1, 0)
+                await owner_mav.send_bytes(build_v2_frame(76, payload))
+                assert await wait_for(lambda: rig["sim"]._state.armed, 10)
+
+                # Someone else, holding nothing, tries to disarm it.
+                async with http.ws_connect(
+                        f"{base}/mavlink?client_id=intruder") as bad:
+                    disarm = struct.pack("<7f", 0, 0, 0, 0, 0, 0, 0) + \
+                        struct.pack("<HBBB", 400, 1, 1, 0)
+                    await bad.send_bytes(build_v2_frame(76, disarm))
+                    await asyncio.sleep(2)
+                    assert rig["sim"]._state.armed, \
+                        "a non-owner disarmed the aircraft"
+            await owner_mav.close()
+
+    @pytest.mark.asyncio
+    async def test_unattributed_commands_are_dropped(self, rig):
+        """Without a client id there is nothing to judge, so nothing is
+        forwarded — not even under trust-local."""
+        base = f"http://127.0.0.1:{rig['port']}/device/guarded-kit"
+        async with aiohttp.ClientSession() as http:
+            async with http.ws_connect(f"{base}/mavlink") as anon:
+                before = rig["sim"]._state.armed
+                payload = struct.pack("<7f", 1 if not before else 0,
+                                      0, 0, 0, 0, 0, 0) + \
+                    struct.pack("<HBBB", 400, 1, 1, 0)
+                await anon.send_bytes(build_v2_frame(76, payload))
+                await asyncio.sleep(2)
+                assert rig["sim"]._state.armed == before

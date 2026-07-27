@@ -7,7 +7,13 @@ import contextlib
 import json
 import logging
 from dataclasses import dataclass, field
+from pathlib import Path
 
+from mavguard.broker import Broker
+from mavguard.config import MavguardConfig, load_config
+from mavguard.router.bridge import (
+    HubClientTransport, HubControlServer, SourceFcTransport, decode,
+)
 from mavguard.router.sources import Source, build_source
 
 log = logging.getLogger(__name__)
@@ -37,10 +43,13 @@ class RouterConfig:
     # hub with a stale backlog the moment the link returns.
     max_queue: int = 256
     verify_tls: bool = True
-    # What this router can enforce on commands heading for the vehicle. The
-    # hub refuses to relay commands to a router that claims nothing, because
-    # a bare radio feed has no broker behind it to refuse them.
-    capabilities: list = field(default_factory=list)
+    # A mavguard config for the broker this router runs. Without one the
+    # router cannot judge a command and stays telemetry-only.
+    broker_config: str = ""
+    # Offline field use: treat anyone who reaches this router as a pilot.
+    # Physical proximity is the authorisation. Deliberately explicit, because
+    # it is the wrong answer anywhere a network can reach.
+    trust_local: bool = False
     extra: dict = field(default_factory=dict)
 
 
@@ -59,15 +68,54 @@ class Router:
         self._sent = 0
         self._received = 0
 
+        self._broker: Broker | None = None
+        self._clients: HubClientTransport | None = None
+        self._control: HubControlServer | None = None
+        self._ws = None
+
     @property
     def stats(self) -> dict:
         return {"sent": self._sent, "received": self._received,
                 "dropped": self._dropped}
 
+    def _broker_config(self) -> MavguardConfig | None:
+        """The security posture this router enforces, or None for none."""
+        cfg = self._config
+        if cfg.broker_config:
+            return load_config(Path(cfg.broker_config))
+        if cfg.trust_local:
+            mc = MavguardConfig()
+            mc.security.tier = "minimal"
+            mc.protocol.default_role = "pilot"
+            log.warning("trust-local: anyone who reaches this router is a "
+                        "pilot. Correct beside the aircraft, wrong anywhere "
+                        "a network can reach it.")
+            return mc
+        return None
+
     async def run(self) -> None:
         self._running = True
         self._source = build_source(self._config.source)
-        await self._source.start(self._on_local_data)
+
+        broker_cfg = self._broker_config()
+        if broker_cfg is not None:
+            # The broker owns the source: it needs to gate what reaches the
+            # flight controller, which it cannot do from beside the pipe.
+            self._broker = Broker(broker_cfg)
+            self._clients = HubClientTransport(self._send_binary)
+            self._control = HubControlServer(self._send_text,
+                                             self._broker._on_control_message)
+            self._broker.inject(fc=SourceFcTransport(self._source),
+                                clients=[self._clients],
+                                control=self._control)
+            await self._broker.start()
+            log.info("Enforcing authority locally (%s tier, default role %s)",
+                     broker_cfg.security.tier, broker_cfg.protocol.default_role)
+        else:
+            await self._source.start(self._on_local_data)
+            log.warning("No broker config and --trust-local not set: this "
+                        "router enforces nothing, so the hub will keep the "
+                        "link telemetry-only.")
         log.info("Reading %s", self._source.describe())
 
         attempt = 0
@@ -92,7 +140,11 @@ class Router:
 
     async def stop(self) -> None:
         self._running = False
-        if self._source:
+        if self._broker:
+            await self._broker.stop()     # also stops the source it owns
+            self._broker = None
+            self._source = None
+        elif self._source:
             await self._source.stop()
             self._source = None
 
@@ -128,7 +180,8 @@ class Router:
                         "agent_id": self._config.agent_id,
                         "source": self._source.describe() if self._source else "",
                         "notes": self._config.notes,
-                        "capabilities": list(self._config.capabilities),
+                        "capabilities": (["authority"] if self._broker
+                                         else []),
                         **self._config.extra,
                     })
 
@@ -153,30 +206,92 @@ class Router:
         finally:
             self._ws = None
 
+    # ── hub link plumbing ────────────────────────────────────────
+
+    async def _send_binary(self, data: bytes) -> bool:
+        ws = self._ws
+        if ws is None or ws.closed:
+            return False
+        with contextlib.suppress(ConnectionResetError, RuntimeError):
+            await ws.send_bytes(data)
+            self._sent += len(data)
+            return True
+        return False
+
+    async def _send_text(self, msg: dict) -> bool:
+        ws = self._ws
+        if ws is None or ws.closed:
+            return False
+        with contextlib.suppress(ConnectionResetError, RuntimeError):
+            await ws.send_json(msg)
+            return True
+        return False
+
     async def _pump(self, ws) -> None:
-        """Vehicle → hub in one task, hub → vehicle in this one."""
+        """Carry the hub link until it drops."""
+        self._ws = ws
 
-        async def upstream():
-            try:
-                while True:
-                    data = await self._queue.get()
-                    if ws.closed:
-                        return
-                    await ws.send_bytes(data)
-                    self._sent += len(data)
-            except (asyncio.CancelledError, ConnectionResetError):
-                return
+        # Without a broker the router is a plain pipe: everything the vehicle
+        # says goes up, and the hub refuses to send anything down.
+        upstream = None
+        if self._broker is None:
+            async def pipe():
+                try:
+                    while True:
+                        data = await self._queue.get()
+                        if ws.closed:
+                            return
+                        await ws.send_bytes(bytes([0x00]) + data)
+                        self._sent += len(data)
+                except (asyncio.CancelledError, ConnectionResetError):
+                    return
 
-        task = asyncio.create_task(upstream())
+            upstream = asyncio.create_task(pipe())
+
         try:
             async for msg in ws:
-                if msg.type == WSMsgType.BINARY and self._source:
-                    # Commands from an operator, straight out to the vehicle.
-                    await self._source.send(msg.data)
+                if msg.type == WSMsgType.BINARY:
+                    await self._on_hub_binary(msg.data)
+                elif msg.type == WSMsgType.TEXT:
+                    await self._on_hub_text(msg.data)
                 elif msg.type in (WSMsgType.CLOSE, WSMsgType.ERROR):
                     break
         finally:
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
+            if upstream:
+                upstream.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await upstream
+            # Browsers are gone with the link. Telling the broker means an
+            # owner who dropped starts its disconnect timer rather than
+            # holding the aircraft forever.
+            if self._clients:
+                self._clients.drop_all()
+            self._ws = None
         log.warning("Hub link closed")
+
+    async def _on_hub_binary(self, frame: bytes) -> None:
+        if self._broker is None or self._clients is None:
+            return                      # telemetry-only: nothing comes down
+        client_id, data = decode(frame)
+        if not data:
+            return
+        # Unattributed commands cannot be judged, so they are not accepted.
+        if client_id is None:
+            log.debug("Dropping unattributed inbound frame")
+            return
+        self._clients.client_data(client_id, data)
+
+    async def _on_hub_text(self, raw: str) -> None:
+        try:
+            msg = json.loads(raw)
+        except json.JSONDecodeError:
+            return
+        op = msg.get("op")
+
+        if op == "control" and self._control:
+            await self._control.handle(msg.get("ctrl_id") or "",
+                                       msg.get("msg") or {})
+        elif op == "client_open" and self._clients:
+            self._clients.client_opened(msg.get("client_id", ""))
+        elif op == "client_close" and self._clients:
+            self._clients.client_closed(msg.get("client_id", ""))

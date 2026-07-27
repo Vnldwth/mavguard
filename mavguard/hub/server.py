@@ -518,11 +518,18 @@ class Hub:
                 return True
             return False
 
+        async def send_text(msg: dict) -> bool:
+            if ws.closed:
+                return False
+            with contextlib.suppress(ConnectionResetError, RuntimeError):
+                await ws.send_json(msg)
+                return True
+            return False
+
         session = AgentSession(device, self._logs.for_device(device.id),
-                               send=send_upstream,
+                               send=send_upstream, send_text=send_text,
                                on_change=self._broadcast_status_for)
         session.has_authority = has_authority
-        session.agent_ws = ws
         self._sessions[device.id] = session
         await session.start()
         if not has_authority:
@@ -537,11 +544,14 @@ class Hub:
         try:
             async for msg in ws:
                 if msg.type == WSMsgType.BINARY:
-                    session.feed(msg.data)
+                    if has_authority:
+                        target, data = session.feed_framed(msg.data)
+                        if target is not None:
+                            await self._send_bytes_to_client(session, target, data)
+                    else:
+                        session.feed(msg.data)
                 elif msg.type == WSMsgType.TEXT:
-                    # Reserved for agent-side status; ignore unknown chatter
-                    # rather than dropping a live vehicle link over it.
-                    pass
+                    await self._on_agent_text(session, msg.data)
         except (ConnectionResetError, OSError):
             pass
         finally:
@@ -554,6 +564,34 @@ class Hub:
             await self._broadcast_roster()
             log.info("Agent %s detached", device.id)
         return ws
+
+    @staticmethod
+    async def _send_bytes_to_client(session, client_id: str, data: bytes) -> None:
+        ws = session.mav_clients.get(client_id)
+        if ws is not None and not ws.closed:
+            with contextlib.suppress(ConnectionResetError, RuntimeError):
+                await ws.send_bytes(data)
+
+    async def _on_agent_text(self, session, raw: str) -> None:
+        """Control-protocol replies and notifications from the agent broker."""
+        try:
+            msg = json.loads(raw)
+        except json.JSONDecodeError:
+            return
+        if msg.get("op") != "control":
+            return
+
+        payload = msg.get("msg") or {}
+        ctrl_id = msg.get("ctrl_id")
+        if ctrl_id is None:
+            # A notification for everyone watching this device.
+            targets = list(session.control_clients.values())
+        else:
+            one = session.control_clients.get(ctrl_id)
+            targets = [one] if one is not None else []
+
+        for ws in targets:
+            await self._send(ws, payload)
 
     def _register_agent_device(self, reg: dict, name: str, peer: str):
         """Create or reuse the roster entry for an attaching agent."""
@@ -605,6 +643,11 @@ class Hub:
             return ws
 
         client_id = (request.query.get("client_id") or "").strip()
+
+        if device.attach == "agent":
+            await self._relay_via_agent(ws, session, client_id)
+            return ws
+
         if client_id:
             if await self._relay_as_client(ws, device, client_id):
                 return ws
@@ -614,6 +657,39 @@ class Hub:
 
         await self._relay_shared(ws, device_id, session)
         return ws
+
+    async def _relay_via_agent(self, ws, session, client_id: str) -> None:
+        """Browser ↔ agent. Commands are tagged with the client so the
+        router's broker can judge them; without a client id they cannot be
+        judged, so the link is watch-only."""
+        self._counter += 1
+        sub_id = client_id or f"anon-{self._counter}"
+
+        def forward(data: bytes) -> None:
+            if not ws.closed:
+                asyncio.create_task(self._safe_send_bytes(ws, data))
+
+        session.subscribe(sub_id, forward)
+        if client_id:
+            session.mav_clients[client_id] = ws
+            await session.send_text({"op": "client_open",
+                                     "client_id": client_id})
+        await self._broadcast_roster()
+
+        try:
+            async for msg in ws:
+                if msg.type != WSMsgType.BINARY:
+                    continue
+                if not self._may_command(session) or not client_id:
+                    continue
+                await session.send_to_client(client_id, msg.data)
+        finally:
+            session.unsubscribe(sub_id)
+            if client_id:
+                session.mav_clients.pop(client_id, None)
+                await session.send_text({"op": "client_close",
+                                         "client_id": client_id})
+            await self._broadcast_roster()
 
     @staticmethod
     def _may_command(session) -> bool:
@@ -704,6 +780,39 @@ class Hub:
         with contextlib.suppress(ConnectionResetError, RuntimeError):
             await ws.send_bytes(data)
 
+    async def _control_via_agent(self, ws, device_id: str) -> None:
+        """Ownership for an agent device is decided by the router's broker,
+        out beside the aircraft. The hub carries the conversation; it does not
+        take part in it."""
+        session = self._sessions.get(device_id)
+        if session is None or not getattr(session, "has_authority", False):
+            await self._send(ws, {
+                "op": "error",
+                "reason": "this device has no authority broker — "
+                          "the link is telemetry-only"})
+            await ws.close(code=4005, message=b"no authority")
+            return
+
+        self._counter += 1
+        ctrl_id = f"hubctl-{self._counter}"
+        session.control_clients[ctrl_id] = ws
+        try:
+            async for msg in ws:
+                if msg.type != WSMsgType.TEXT:
+                    continue
+                try:
+                    payload = json.loads(msg.data)
+                except json.JSONDecodeError:
+                    await self._send(ws, {"op": "error",
+                                          "reason": "malformed json"})
+                    continue
+                await session.send_text({"op": "control", "ctrl_id": ctrl_id,
+                                         "msg": payload})
+        except (ConnectionResetError, OSError):
+            pass
+        finally:
+            session.control_clients.pop(ctrl_id, None)
+
     async def _ws_control(self, request: web.Request) -> web.WebSocketResponse:
         """Relay the JSON control channel to the device's mavguard.
 
@@ -718,6 +827,10 @@ class Hub:
         device = self._registry.get(device_id)
         if device is None:
             await ws.close(code=4004, message=b"unknown device")
+            return ws
+
+        if device.attach == "agent":
+            await self._control_via_agent(ws, device_id)
             return ws
 
         try:

@@ -200,14 +200,31 @@ class Broker:
             return Role.PAYLOAD_OP
         return self._default_role
 
+    def inject(self, fc=None, clients=None, control=None) -> None:
+        """Supply transports instead of building them from config.
+
+        mavguard-router runs a broker whose flight controller is a serial
+        radio and whose clients arrive down a WebSocket to a hub. Rather than
+        reimplement the two gates out there — where they would drift from
+        these — it borrows this broker whole and swaps the plumbing.
+        """
+        if fc is not None:
+            self._fc = fc
+        if clients is not None:
+            self._client_transports = list(clients)
+        if control is not None:
+            self._control = control
+
     async def start(self) -> None:
         # The sim must be listening before the FC transport dials it, or the
         # transport burns its first retry interval on a refused connection.
         if self._sim and self._config.sim.auto_start:
             await self._sim.start()
 
-        self._fc = self._build_fc_transport()
-        self._client_transports = self._build_client_transports()
+        if self._fc is None:
+            self._fc = self._build_fc_transport()
+        if not self._client_transports:
+            self._client_transports = self._build_client_transports()
 
         await self._fc.start(self._on_fc_data)
 
@@ -223,11 +240,12 @@ class Broker:
                 ct.set_control_handler(self._on_control_message)
                 self._ws_transport = ct
 
-        self._control = ControlServer(
-            self._config.control.bind,
-            self._config.control.port,
-            self._on_control_message,
-        )
+        if self._control is None:
+            self._control = ControlServer(
+                self._config.control.bind,
+                self._config.control.port,
+                self._on_control_message,
+            )
         await self._control.start()
 
         await self._tak.start()
