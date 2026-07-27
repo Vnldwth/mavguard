@@ -1,0 +1,45 @@
+# Security posture for a mavguard-router's embedded broker.
+#
+#   mavguard-router --hub wss://… --name "Field quad" \
+#                   --source serial:/dev/ttyUSB0@57600 \
+#                   --broker-config router-broker.toml
+#
+# Only [security], [protocol], [roles], [ownership], and [notifications]
+# matter here. The router injects its own flight controller (the local
+# source) and its own client transport (browsers, via the hub), so [fc] and
+# [clients] are ignored.
+#
+# The router validates tokens itself. That is the point of running the broker
+# out here: the hub relays identity it cannot forge, because it holds no
+# signing key.
+
+[security]
+tier = "oidc"
+
+[security.oidc]
+issuer = "https://auth.example.com/application/o/mavguard/"
+client_id = "25fQzlYswB0Ch3LwtWSLcmYW4EpT1ZZwXTOPofoy"
+scopes = ["openid", "profile", "email", "groups"]
+pilot_groups = ["mavguard-pilots"]
+payload_op_groups = ["mavguard-payload-ops"]
+groups_claim = "groups"
+jwks_cache_ttl = 3600
+
+[protocol]
+default_role = "observer"
+payload_bypass_ownership = true
+
+[ownership]
+mode = "open"
+disconnect_timeout_s = 5.0
+request_timeout_s = 30.0
+
+[notifications]
+statustext = true
+control_status_hz = 1.0
+
+# NOTE: an aircraft that flies out of network range cannot reach the identity
+# provider, and no token will validate — everyone drops to observer, which is
+# the safe direction but means nobody can command. For genuinely offline work
+# use --trust-local instead, or pre-share a public key via
+# security.oidc.public_key_file so validation works without a round trip.
