@@ -1,13 +1,23 @@
-"""Lightweight MAVLink flight controller simulator.
+"""MAVLink flight controller simulator with a real flight model.
 
-Speaks enough of the MAVLink stream that mavguard — and any GCS behind it —
-sees a plausible vehicle: heartbeats, GPS, attitude, battery drain, and
-COMMAND_ACK responses to arm/disarm/mode/takeoff/land.
+Position is integrated from velocity, so the aircraft behaves like an
+aircraft: it accelerates to a bounded speed, turns at a bounded rate,
+decelerates into a waypoint, climbs at a sane rate, lands where it happens
+to be, and continues from there when you arm it again.
 
-It is deliberately *not* a flight dynamics model. It flies a scripted pattern
-so the map, ADI, and telemetry cards have real-looking data to render. For
-protocol-level fidelity (missions, params, failsafes, EKF gating) run
-ArduPilot SITL instead — see docker-compose.sitl.yml.
+That last part is the point. This used to place the vehicle on a parametric
+curve indexed by wall-clock time, which meant landing and re-arming made it
+reappear wherever the curve had drifted to in the meantime.
+
+Deliberate departures from realism, and only these:
+
+  - The battery never drains. A demo or an overnight soak should not end on
+    a flat pack.
+  - No wind, no sensor noise, no EKF. Attitude follows from the acceleration
+    needed to hold a velocity rather than from a rate controller.
+
+For deeper protocol fidelity — failsafes, EKF gating, real ArduPilot
+behaviour — run SITL instead; see docker-compose.sitl.yml.
 
 Two ways to run it:
 
@@ -93,6 +103,22 @@ DEFAULT_PARAMS: dict[str, float] = {
     "LOG_BITMASK": 176126.0,
 }
 
+# ── Vehicle limits ───────────────────────────────────────────────────
+# Roughly ArduCopter defaults for a small multirotor. The point is that the
+# aircraft obeys them: it accelerates, it has a turn rate, it arrives at a
+# waypoint by decelerating into it. Nothing teleports.
+
+MAX_SPEED = 5.0          # m/s   WPNAV_SPEED
+MAX_ACCEL = 2.5          # m/s²  WPNAV_ACCEL
+MAX_CLIMB = 2.5          # m/s   PILOT_SPEED_UP
+MAX_DESCENT = 1.5        # m/s   descent is slower than climb
+LAND_SPEED = 0.5         # m/s   final metres, LAND_SPEED
+LAND_SLOW_ALT = 10.0     # m     where the descent eases off
+MAX_YAW_RATE = 90.0      # deg/s
+WP_RADIUS = 2.0          # m     WPNAV_RADIUS
+RTL_ALT = 15.0           # m     climb to this before returning
+GRAVITY = 9.80665
+
 MSG_COMMAND_LONG = 76
 MSG_SET_MODE = 11
 MSG_PARAM_REQUEST_LIST = 21
@@ -137,165 +163,113 @@ def build_v2_frame(msg_id: int, payload: bytes, sys_id: int = 1,
 
 
 class DroneState:
+    """Where the aircraft is and what it is doing.
+
+    Position is integrated from velocity, never assigned from a curve — that
+    is what makes landing somewhere and taking off again continue from where
+    you left it rather than jumping.
+    """
+
     def __init__(self, lat: float, lon: float, alt: float):
         self.home_lat, self.home_lon = lat, lon
         self.lat, self.lon = lat, lon
-        self.alt_msl = self.alt_agl = 0.0
-        self.target_alt = alt
+        self.alt_agl = 0.0
+        self.alt_msl = 0.0
+
+        # Velocity in the local NED frame, m/s. vd is positive *down*, which
+        # is what MAVLink expects on the wire.
+        self.vn = self.ve = self.vd = 0.0
+
         self.heading = 0.0
-        self.speed = 0.0
-        self.vx = self.vy = self.vz = 0.0
         self.roll = self.pitch = self.yaw = 0.0
+
         self.armed = False
         self.mode = MODE_STABILIZE
+
+        # Where guidance is trying to get to. None means hold position.
+        self.target_lat: float | None = None
+        self.target_lon: float | None = None
+        self.target_alt = alt
+        self.mission_index = 0
+
         self.battery_pct = 100.0
         self.battery_mv = 16800
         self.satellites = 12
         self.fix_type = 3
         self.throttle = 0
-        self.airspeed = 0.0
-        self.climb = 0.0
+
+    # Derived, for the message builders.
+    @property
+    def speed(self) -> float:
+        return math.hypot(self.vn, self.ve)
+
+    @property
+    def climb(self) -> float:
+        return -self.vd
+
+    @property
+    def airspeed(self) -> float:
+        return self.speed
 
 
 # ── Flight patterns ──────────────────────────────────────────────────
+#
+# A pattern is a set of waypoints, not a curve the aircraft is placed on.
+# The vehicle flies them with the same guidance it uses for an uploaded
+# mission, so it accelerates, banks, arrives, and — crucially — carries on
+# from wherever it actually is rather than from wherever a clock says.
+
+def _wp(lat: float, lon: float, alt: float, command: int = 16) -> dict:
+    return {"p1": 0.0, "p2": 0.0, "p3": 0.0, "p4": 0.0,
+            "x": int(lat * 1e7), "y": int(lon * 1e7), "z": alt,
+            "command": command, "frame": 3, "current": 0, "autocontinue": 1}
 
 
-class FlightPattern:
-    name = "none"
-
-    def update(self, s: DroneState, dt: float, t: float) -> None:
-        raise NotImplementedError
+def _offset(lat: float, lon: float, dn: float, de: float) -> tuple[float, float]:
+    return (lat + dn / 111320.0,
+            lon + de / (111320.0 * math.cos(math.radians(lat))))
 
 
-class HoverPattern(FlightPattern):
-    """Station-keep with the small drift a real GPS hold shows."""
+def pattern_mission(name: str, lat: float, lon: float, radius: float,
+                    alt: float) -> list[dict]:
+    """Waypoints for a named pattern, centred on home."""
+    pts: list[tuple[float, float]] = []
 
-    name = "hover"
+    if name == "hover":
+        pts = [(0.0, 0.0)]
+    elif name == "circle":
+        n = 12
+        pts = [(radius * math.cos(2 * math.pi * i / n),
+                radius * math.sin(2 * math.pi * i / n)) for i in range(n)]
+    elif name == "figure8":
+        n = 16
+        for i in range(n):
+            a = 2 * math.pi * i / n
+            pts.append((radius * math.sin(a), radius * math.sin(a) * math.cos(a)))
+    elif name == "survey":
+        width, spacing = radius * 2, max(radius / 2.5, 10.0)
+        legs = max(int(width / spacing), 2)
+        for leg in range(legs):
+            across = leg * spacing - width / 2
+            along = width / 2 if leg % 2 else -width / 2
+            pts.append((along, across))
+            pts.append((-along, across))
+    else:
+        pts = [(0.0, 0.0)]
 
-    def update(self, s: DroneState, dt: float, t: float) -> None:
-        s.lat = s.home_lat + 0.000006 * math.sin(t * 0.31)
-        s.lon = s.home_lon + 0.000006 * math.cos(t * 0.23)
-        s.heading = (t * 4) % 360
-        s.speed = 0.3
-        s.vx, s.vy = 0.1 * math.sin(t * 0.31), 0.1 * math.cos(t * 0.23)
-        s.roll = 1.5 * math.sin(t * 0.5)
-        s.pitch = 1.5 * math.cos(t * 0.4)
-        s.throttle = 48
-        s.airspeed = 0.2
-
-
-class CirclePattern(FlightPattern):
-    """Orbit the home point, banking into the turn."""
-
-    name = "circle"
-
-    def __init__(self, radius_m: float = 100.0, speed: float = 5.0):
-        self.radius = max(radius_m, 5.0)
-        self.speed = speed
-
-    def update(self, s: DroneState, dt: float, t: float) -> None:
-        omega = self.speed / self.radius
-        angle = t * omega
-        s.lat = s.home_lat + self.radius * math.cos(angle) / 111320
-        s.lon = s.home_lon + self.radius * math.sin(angle) / (
-            111320 * math.cos(math.radians(s.home_lat)))
-        s.heading = (math.degrees(angle) + 90) % 360
-        s.speed = self.speed
-        s.vx = self.speed * math.cos(math.radians(s.heading))
-        s.vy = self.speed * math.sin(math.radians(s.heading))
-        s.roll = -math.degrees(math.atan(self.speed * omega / 9.81))
-        s.pitch = -2.0
-        s.throttle = 55
-        s.airspeed = self.speed * 0.95
+    mission = []
+    for dn, de in pts:
+        wlat, wlon = _offset(lat, lon, dn, de)
+        mission.append(_wp(wlat, wlon, alt))
+    return mission
 
 
-class SurveyPattern(FlightPattern):
-    """Boustrophedon lawnmower — the shape a real mapping mission flies."""
-
-    name = "survey"
-
-    def __init__(self, width_m: float = 200.0, spacing_m: float = 40.0,
-                 speed: float = 8.0):
-        self.width = width_m
-        self.spacing = spacing_m
-        self.speed = speed
-        self._legs = max(int(width_m / spacing_m), 2)
-
-    def update(self, s: DroneState, dt: float, t: float) -> None:
-        leg_time = self.width / self.speed
-        turn_time = self.spacing / self.speed
-        cycle = leg_time + turn_time
-        total = self._legs * cycle
-        phase = t % total
-        leg = int(phase // cycle)
-        within = phase - leg * cycle
-
-        across = leg * self.spacing - self.width / 2
-        if within < leg_time:
-            frac = within / leg_time
-            along = (frac if leg % 2 == 0 else 1 - frac) * self.width - self.width / 2
-            s.heading = 0.0 if leg % 2 == 0 else 180.0
-            s.speed = self.speed
-        else:
-            along = (self.width / 2) if leg % 2 == 0 else (-self.width / 2)
-            across += self.spacing * (within - leg_time) / turn_time
-            s.heading = 90.0
-            s.speed = self.speed * 0.6
-
-        s.lat = s.home_lat + along / 111320
-        s.lon = s.home_lon + across / (111320 * math.cos(math.radians(s.home_lat)))
-        s.vx = s.speed * math.cos(math.radians(s.heading))
-        s.vy = s.speed * math.sin(math.radians(s.heading))
-        s.roll = 0.0
-        s.pitch = -4.0
-        s.throttle = 52
-        s.airspeed = s.speed
-
-
-class FigureEightPattern(FlightPattern):
-    """Lemniscate — exercises heading wrap through all four quadrants."""
-
-    name = "figure8"
-
-    def __init__(self, size_m: float = 120.0, speed: float = 6.0):
-        self.size = size_m
-        self.speed = speed
-
-    def update(self, s: DroneState, dt: float, t: float) -> None:
-        omega = self.speed / self.size
-        a = t * omega
-        dn = self.size * math.sin(a)
-        de = self.size * math.sin(a) * math.cos(a)
-        s.lat = s.home_lat + dn / 111320
-        s.lon = s.home_lon + de / (111320 * math.cos(math.radians(s.home_lat)))
-
-        vn = self.size * omega * math.cos(a)
-        ve = self.size * omega * math.cos(2 * a)
-        s.heading = math.degrees(math.atan2(ve, vn)) % 360
-        s.speed = math.hypot(vn, ve)
-        s.vx, s.vy = vn, ve
-        s.roll = 20 * math.cos(2 * a)
-        s.pitch = -3.0
-        s.throttle = 56
-        s.airspeed = s.speed
-
-
-PATTERNS: dict[str, type[FlightPattern]] = {
-    "hover": HoverPattern,
-    "circle": CirclePattern,
-    "survey": SurveyPattern,
-    "figure8": FigureEightPattern,
+PATTERNS: dict[str, str] = {
+    "hover": "Hold station over home",
+    "circle": "Orbit home",
+    "survey": "Boustrophedon lawnmower",
+    "figure8": "Lemniscate",
 }
-
-
-def make_pattern(name: str, speed: float = 5.0, radius: float = 100.0) -> FlightPattern:
-    if name == "circle":
-        return CirclePattern(radius, speed)
-    if name == "survey":
-        return SurveyPattern(radius * 2, radius / 2.5, speed)
-    if name == "figure8":
-        return FigureEightPattern(radius, speed)
-    return HoverPattern()
 
 
 # ── The simulator ────────────────────────────────────────────────────
@@ -320,7 +294,6 @@ class SimulatedFC:
         self.radius = radius
 
         self._state = DroneState(lat, lon, alt)
-        self._pattern = make_pattern(pattern, speed, radius)
         self._server: asyncio.Server | None = None
         self._task: asyncio.Task | None = None
         self._clients: dict[str, asyncio.StreamWriter] = {}
@@ -375,29 +348,67 @@ class SimulatedFC:
     # ── runtime controls (driven from the UI) ────────────────────
 
     def set_pattern(self, name: str) -> None:
+        """Load a pattern as a mission and fly it.
+
+        Patterns used to be parametric curves the aircraft was placed on,
+        indexed by wall-clock time — which is why landing and re-arming made
+        it reappear somewhere else. They are waypoints now, flown by the same
+        guidance as any other plan.
+        """
         if name not in PATTERNS:
             raise ValueError(f"unknown pattern: {name}")
         self.pattern_name = name
-        self._pattern = make_pattern(name, self.speed, self.radius)
-        log.info("Sim pattern → %s", name)
+        self._mission = pattern_mission(name, self._state.home_lat,
+                                        self._state.home_lon, self.radius,
+                                        self._state.target_alt or 30.0)
+        self._state.mission_index = 0
+        log.info("Sim pattern → %s (%d waypoints)", name, len(self._mission))
 
     def set_speed(self, speed: float) -> None:
         self.speed = max(0.5, min(speed, 30.0))
-        self._pattern = make_pattern(self.pattern_name, self.speed, self.radius)
 
     def set_radius(self, radius: float) -> None:
         self.radius = max(10.0, min(radius, 2000.0))
-        self._pattern = make_pattern(self.pattern_name, self.speed, self.radius)
+        # Resize the flown pattern to match.
+        if self._mission:
+            self.set_pattern(self.pattern_name)
 
     def set_home(self, lat: float, lon: float) -> None:
         self._state.home_lat, self._state.home_lon = lat, lon
         self._state.lat, self._state.lon = lat, lon
 
     def set_armed(self, armed: bool) -> None:
+        """Arm or disarm out of band (the web UI's Simulator panel).
+
+        Arming puts the motors on, not the aircraft in the air. Use fly() to
+        get it airborne and moving.
+        """
         self._state.armed = armed
-        self._state.mode = MODE_LOITER if armed else MODE_STABILIZE
+        if armed:
+            self._state.mode = MODE_LOITER
+            self._state.mission_index = 0
+        else:
+            self._state.mode = MODE_STABILIZE
+            self._state.vn = self._state.ve = self._state.vd = 0.0
+
+    def fly(self, alt: float | None = None) -> None:
+        """Arm, take off, and start the loaded pattern — for a demo instance
+        that should show something moving without anyone commanding it."""
+        s = self._state
+        s.armed = True
+        s.target_alt = alt or s.target_alt or 30.0
+        if not self._mission:
+            self._mission = pattern_mission(self.pattern_name, s.home_lat,
+                                            s.home_lon, self.radius,
+                                            s.target_alt)
+        s.mission_index = 0
+        s.mode = MODE_AUTO
+        log.info("Sim flying %s at %.0fm", self.pattern_name, s.target_alt)
 
     def set_battery(self, pct: float) -> None:
+        """Battery is infinite by design — the one deliberate departure from
+        realism, so a demo or a long soak test never ends on a flat pack.
+        Everything else obeys the flight model."""
         self._state.battery_pct = max(0.0, min(pct, 100.0))
 
     def status(self) -> dict:
@@ -472,21 +483,46 @@ class SimulatedFC:
 
             if cmd == CMD_COMPONENT_ARM_DISARM:
                 arming = p1 > 0.5
-                if arming and s.battery_pct < 5:
-                    self._ack(cmd, 4, cid)  # DENIED — prearm
-                    self._statustext("PreArm: Battery below minimum")
+                force = len(payload) >= 8 and \
+                    struct.unpack_from("<f", payload, 4)[0] == 21196.0
+
+                if arming:
+                    if s.armed:
+                        self._ack(cmd, 0, cid)
+                        return
+                    if s.fix_type < 3 or s.satellites < 6:
+                        self._ack(cmd, 4, cid)
+                        self._statustext("PreArm: Need 3D Fix")
+                        return
+                    s.armed = True
+                    # Arming does not put you in the air. You are on the
+                    # ground, motors spinning, until something commands a
+                    # climb — which is why re-arming after a landing used to
+                    # look like teleporting.
+                    s.mode = MODE_LOITER
+                    s.target_lat = s.target_lon = None
+                    s.mission_index = 0
+                    log.info("Sim ARMED by %s at %.6f,%.6f", cid, s.lat, s.lon)
+                    self._statustext("Armed")
+                    self._ack(cmd, 0, cid)
                     return
-                s.armed = arming
-                s.mode = MODE_LOITER if arming else MODE_STABILIZE
-                log.info("Sim %s by %s", "ARMED" if arming else "DISARMED", cid)
-                self._statustext("Armed" if arming else "Disarmed")
+
+                # Disarming in flight drops the aircraft, so ArduCopter
+                # refuses it without the magic force value.
+                if s.alt_agl > 0.5 and not force:
+                    self._ack(cmd, 4, cid)
+                    self._statustext("Disarm: vehicle is airborne")
+                    return
+                s.armed = False
+                s.mode = MODE_STABILIZE
+                log.info("Sim DISARMED by %s", cid)
+                self._statustext("Disarmed")
                 self._ack(cmd, 0, cid)
 
             elif cmd == CMD_DO_SET_MODE:
                 mode = int(struct.unpack_from("<f", payload, 4)[0])
                 if mode in MODE_NAMES:
-                    s.mode = mode
-                    self._statustext(f"Mode {MODE_NAMES[mode]}")
+                    self._enter_mode(s, mode)
                     self._ack(cmd, 0, cid)
                 else:
                     self._ack(cmd, 4, cid)
@@ -496,7 +532,13 @@ class SimulatedFC:
                     self._ack(cmd, 4, cid)
                     self._statustext("Takeoff denied: not armed")
                     return
+                if s.alt_agl > 1.0:
+                    self._ack(cmd, 4, cid)
+                    self._statustext("Takeoff denied: already flying")
+                    return
                 alt = struct.unpack_from("<f", payload, 24)[0]
+                # Climb from where we are — not from where a curve says.
+                s.target_lat, s.target_lon = s.lat, s.lon
                 s.target_alt = alt if alt > 0 else 30.0
                 s.mode = MODE_GUIDED
                 self._statustext(f"Takeoff to {s.target_alt:.0f}m")
@@ -504,6 +546,7 @@ class SimulatedFC:
 
             elif cmd == CMD_NAV_LAND:
                 s.mode = MODE_LAND
+                s.target_lat, s.target_lon = s.lat, s.lon
                 s.target_alt = 0.0
                 self._statustext("Landing")
                 self._ack(cmd, 0, cid)
@@ -566,8 +609,15 @@ class SimulatedFC:
         elif msg_id == MSG_SET_MODE and len(payload) >= 6:
             mode = struct.unpack_from("<I", payload, 0)[0]
             if mode in MODE_NAMES:
-                s.mode = mode
-                self._statustext(f"Mode {MODE_NAMES[mode]}")
+                self._enter_mode(s, mode)
+
+    def _enter_mode(self, s: DroneState, mode: int) -> None:
+        if mode == MODE_AUTO:
+            s.mission_index = 0        # AUTO starts the plan from the top
+        if mode in (MODE_LOITER, MODE_POSHOLD, MODE_ALT_HOLD, MODE_STABILIZE):
+            s.target_lat = s.target_lon = None   # hold here, don't go anywhere
+        s.mode = mode
+        self._statustext(f"Mode {MODE_NAMES[mode]}")
 
     # ── outbound ─────────────────────────────────────────────────
 
@@ -713,43 +763,176 @@ class SimulatedFC:
         except asyncio.CancelledError:
             pass
 
+    # ── geodesy ──────────────────────────────────────────────────
+
+    @staticmethod
+    def _ne_to(s: DroneState, lat: float, lon: float) -> tuple[float, float]:
+        """Metres north and east from the aircraft to a point."""
+        dn = (lat - s.lat) * 111320.0
+        de = (lon - s.lon) * 111320.0 * math.cos(math.radians(s.lat))
+        return dn, de
+
+    @staticmethod
+    def _advance(s: DroneState, dn: float, de: float) -> None:
+        s.lat += dn / 111320.0
+        s.lon += de / (111320.0 * math.cos(math.radians(s.lat)))
+
+    # ── guidance ─────────────────────────────────────────────────
+
+    def _guidance(self, s: DroneState) -> tuple[float | None, float | None, float]:
+        """Where the current mode wants to be: (lat, lon, alt).
+
+        A None position means hold where we are — which is what a position
+        controller does when you stop telling it to go anywhere.
+        """
+        if s.mode == MODE_LAND:
+            return None, None, 0.0
+
+        if s.mode == MODE_RTL:
+            dn, de = self._ne_to(s, s.home_lat, s.home_lon)
+            if math.hypot(dn, de) > WP_RADIUS:
+                # Climb to a safe height first, then transit.
+                return s.home_lat, s.home_lon, max(s.alt_agl, RTL_ALT)
+            if s.alt_agl > 0.3:
+                return s.home_lat, s.home_lon, 0.0     # descend over home
+            return None, None, 0.0
+
+        if s.mode == MODE_AUTO and self._mission:
+            item = self._current_mission_item(s)
+            if item is None:
+                s.mode = MODE_LOITER          # plan complete
+                return None, None, s.alt_agl
+            return item
+
+        if s.mode == MODE_GUIDED:
+            return s.target_lat, s.target_lon, s.target_alt
+
+        # STABILIZE / ALT_HOLD / LOITER / POSHOLD: hold station.
+        return None, None, s.alt_agl
+
+    def _current_mission_item(self, s: DroneState):
+        """Walk the uploaded plan, advancing on arrival."""
+        while s.mission_index < len(self._mission):
+            it = self._mission[s.mission_index]
+            cmd = it["command"]
+            lat, lon = it["x"] / 1e7, it["y"] / 1e7
+            alt = it["z"]
+
+            if cmd == 22:                     # NAV_TAKEOFF
+                if s.alt_agl >= alt - 1.0:
+                    s.mission_index += 1
+                    continue
+                return s.lat, s.lon, alt
+            if cmd == 21:                     # NAV_LAND
+                s.mode = MODE_LAND
+                return None, None, 0.0
+            if cmd == 20:                     # RETURN_TO_LAUNCH
+                s.mode = MODE_RTL
+                return s.home_lat, s.home_lon, max(s.alt_agl, RTL_ALT)
+
+            dn, de = self._ne_to(s, lat, lon)
+            if math.hypot(dn, de) < WP_RADIUS and abs(s.alt_agl - alt) < 2.0:
+                s.mission_index += 1
+                self._statustext(f"Reached waypoint {s.mission_index}")
+                continue
+            return lat, lon, alt
+        return None
+
+    # ── integration ──────────────────────────────────────────────
+
     def _step(self, dt: float, t: float) -> None:
         s = self._state
 
         if not s.armed:
-            s.speed = s.vx = s.vy = s.roll = s.pitch = 0.0
-            s.throttle = 0
-            s.airspeed = 0.0
-            # Sink to the ground if we were flying when disarmed.
-            s.alt_agl = max(0.0, s.alt_agl - 5.0 * dt)
-            s.alt_msl = s.alt_agl
-            s.vz = -5.0 if s.alt_agl > 0 else 0.0
-            s.climb = s.vz
-            s.yaw = math.radians(s.heading)
+            self._step_disarmed(s, dt)
             return
 
-        # Climb toward the commanded altitude at a bounded rate.
-        target = 0.0 if s.mode == MODE_LAND else s.target_alt
-        s.vz = max(-3.0, min(3.0, target - s.alt_agl))
-        s.alt_agl = max(0.0, s.alt_agl + s.vz * dt)
-        s.alt_msl = s.alt_agl
-        s.climb = s.vz
+        tgt_lat, tgt_lon, tgt_alt = self._guidance(s)
 
-        if s.mode == MODE_LAND and s.alt_agl <= 0.1:
+        self._step_horizontal(s, dt, tgt_lat, tgt_lon)
+        self._step_vertical(s, dt, tgt_alt)
+        self._step_attitude(s, dt)
+
+        # Position comes from velocity. Always.
+        self._advance(s, s.vn * dt, s.ve * dt)
+        s.alt_agl = max(0.0, s.alt_agl - s.vd * dt)
+        s.alt_msl = s.alt_agl
+
+        # Touchdown: a landing aircraft disarms itself, as ArduCopter does.
+        if s.mode == MODE_LAND and s.alt_agl <= 0.05 and s.vd >= 0:
+            s.alt_agl = 0.0
+            s.vn = s.ve = s.vd = 0.0
             s.armed = False
             s.mode = MODE_STABILIZE
-            self._statustext("Disarmed after land")
+            s.throttle = 0
+            self._statustext("Disarming after land")
+            log.info("Sim landed and disarmed")
 
-        # Only fly the pattern once we're actually off the ground.
-        if s.alt_agl > 1.0 and s.mode != MODE_LAND:
-            self._pattern.update(s, dt, t)
+    def _step_disarmed(self, s: DroneState, dt: float) -> None:
+        """On the ground, staying put. Disarming in flight is refused
+        elsewhere, so there is no free-fall case to model."""
+        s.vn = s.ve = s.vd = 0.0
+        s.roll = s.pitch = 0.0
+        s.throttle = 0
+        s.alt_agl = 0.0
+        s.alt_msl = 0.0
+
+    def _step_horizontal(self, s: DroneState, dt: float,
+                         tgt_lat: float | None, tgt_lon: float | None) -> None:
+        if tgt_lat is None or tgt_lon is None:
+            desired_n = desired_e = 0.0          # hold position
         else:
-            s.speed = s.vx = s.vy = 0.0
-            s.throttle = 60
+            dn, de = self._ne_to(s, tgt_lat, tgt_lon)
+            dist = math.hypot(dn, de)
+            if dist < 0.05:
+                desired_n = desired_e = 0.0
+            else:
+                # Decelerate into the target instead of overshooting it:
+                # the speed we can still stop from in the distance left.
+                cruise = min(MAX_SPEED, math.sqrt(2 * MAX_ACCEL * dist))
+                desired_n = cruise * dn / dist
+                desired_e = cruise * de / dist
 
+        # Accelerate toward the desired velocity, bounded.
+        dvn, dve = desired_n - s.vn, desired_e - s.ve
+        mag = math.hypot(dvn, dve)
+        limit = MAX_ACCEL * dt
+        if mag > limit and mag > 0:
+            dvn, dve = dvn * limit / mag, dve * limit / mag
+        s.vn += dvn
+        s.ve += dve
+
+    def _step_vertical(self, s: DroneState, dt: float, tgt_alt: float) -> None:
+        err = tgt_alt - s.alt_agl
+        if err > 0:
+            desired_vd = -min(MAX_CLIMB, math.sqrt(2 * MAX_ACCEL * err)
+                              if err > 0.5 else err * 2)
+        else:
+            # Ease off close to the ground, the way a real landing does.
+            rate = LAND_SPEED if s.alt_agl < LAND_SLOW_ALT else MAX_DESCENT
+            desired_vd = min(rate, -err * 2 if err > -0.5 else rate)
+        s.vd += max(-MAX_ACCEL * dt, min(MAX_ACCEL * dt, desired_vd - s.vd))
+
+        hover = 45
+        s.throttle = int(max(0, min(100, hover - s.vd * 12)))
+
+    def _step_attitude(self, s: DroneState, dt: float) -> None:
+        """Point where we're going, and lean into the acceleration."""
+        speed = s.speed
+        if speed > 0.4:
+            want = math.degrees(math.atan2(s.ve, s.vn)) % 360
+            delta = (want - s.heading + 540) % 360 - 180
+            step = max(-MAX_YAW_RATE * dt, min(MAX_YAW_RATE * dt, delta))
+            s.heading = (s.heading + step) % 360
         s.yaw = math.radians(s.heading)
-        s.battery_pct = max(0.0, s.battery_pct - dt * 0.05)
-        s.battery_mv = int(12600 + (s.battery_pct / 100) * 4200)
+
+        # Attitude follows from the horizontal acceleration needed to hold
+        # this velocity — a hovering multirotor is level, a moving one isn't.
+        hdg = math.radians(s.heading)
+        fwd = s.vn * math.cos(hdg) + s.ve * math.sin(hdg)
+        rgt = -s.vn * math.sin(hdg) + s.ve * math.cos(hdg)
+        s.pitch = -math.degrees(math.atan2(fwd * 0.35, GRAVITY))
+        s.roll = math.degrees(math.atan2(rgt * 0.35, GRAVITY))
 
     # ── message builders ─────────────────────────────────────────
 
@@ -788,7 +971,7 @@ class SimulatedFC:
             "<IiiiihhhH", int((time.monotonic() - self._t0) * 1000),
             int(s.lat * 1e7), int(s.lon * 1e7),
             int(s.alt_msl * 1000), int(s.alt_agl * 1000),
-            int(s.vx * 100), int(s.vy * 100), int(s.vz * 100),
+            int(s.vn * 100), int(s.ve * 100), int(s.vd * 100),
             int(s.heading * 100) % 36000)
         return build_v2_frame(33, payload, self.sys_id, 1, self._next_seq())
 

@@ -12,19 +12,39 @@ from mavguard.sim.fake_fc import (
     CMD_COMPONENT_ARM_DISARM,
     CMD_NAV_LAND,
     CMD_NAV_TAKEOFF,
+    MAX_SPEED,
+    MODE_AUTO,
+    MODE_GUIDED,
     MODE_LAND,
     MODE_LOITER,
+    MODE_RTL,
     PATTERNS,
     SimulatedFC,
     build_v2_frame,
     crc16_mcrf4xx,
-    make_pattern,
+    pattern_mission,
 )
 
 
-def command_long(command: int, p1: float = 0.0, p7: float = 0.0) -> bytes:
-    """COMMAND_LONG payload: 7 floats, then target/command/confirmation."""
-    payload = struct.pack("<7f", p1, 0, 0, 0, 0, 0, p7)
+def fly_for(sim, seconds, dt=0.1):
+    """Run the model forward."""
+    for i in range(int(seconds / dt)):
+        sim._step(dt, i * dt)
+
+
+def dist_m(sim, lat, lon):
+    import math
+    s = sim._state
+    dn = (lat - s.lat) * 111320.0
+    de = (lon - s.lon) * 111320.0 * math.cos(math.radians(s.lat))
+    return math.hypot(dn, de)
+
+
+def command_long(command: int, p1: float = 0.0, p2: float = 0.0,
+                 p7: float = 0.0) -> bytes:
+    """COMMAND_LONG payload: 7 floats, then target/command/confirmation.
+    DO_SET_MODE carries the mode in param2, so that one matters."""
+    payload = struct.pack("<7f", p1, p2, 0, 0, 0, 0, p7)
     payload += struct.pack("<HBBB", command, 1, 1, 0)
     return build_v2_frame(76, payload)
 
@@ -104,134 +124,214 @@ class TestMessagePayloads:
         assert payload[29] == 12  # satellites
 
 
-class TestPatterns:
-    @pytest.mark.parametrize("name", sorted(PATTERNS))
-    def test_pattern_moves_the_vehicle(self, name):
-        sim = SimulatedFC(pattern=name)
-        sim.set_armed(True)
-        sim._state.alt_agl = sim._state.target_alt
-        start = (sim._state.lat, sim._state.lon)
-        for i in range(200):
-            sim._step(0.1, i * 0.1)
-        assert (sim._state.lat, sim._state.lon) != start
+class TestPatternMissions:
+    """Patterns are waypoints now, not a curve the aircraft is placed on."""
 
     @pytest.mark.parametrize("name", sorted(PATTERNS))
-    def test_pattern_stays_near_home(self, name):
-        """A runaway integration bug shows up as the drone leaving the county."""
-        sim = SimulatedFC(pattern=name, radius=100.0)
-        sim.set_armed(True)
-        sim._state.alt_agl = sim._state.target_alt
-        for i in range(3000):
-            sim._step(0.1, i * 0.1)
-        dlat = abs(sim._state.lat - sim._state.home_lat)
-        dlon = abs(sim._state.lon - sim._state.home_lon)
-        assert dlat < 0.02 and dlon < 0.02
+    def test_pattern_produces_waypoints(self, name):
+        wps = pattern_mission(name, 33.4445, -117.5843, 100.0, 30.0)
+        assert wps, f"{name} produced no waypoints"
+        assert all(w["command"] == 16 for w in wps)
 
     @pytest.mark.parametrize("name", sorted(PATTERNS))
-    def test_heading_always_valid(self, name):
-        sim = SimulatedFC(pattern=name)
-        sim.set_armed(True)
-        sim._state.alt_agl = sim._state.target_alt
-        for i in range(500):
-            sim._step(0.1, i * 0.1)
-            assert 0 <= sim._state.heading < 360
+    def test_waypoints_are_near_home(self, name):
+        wps = pattern_mission(name, 33.4445, -117.5843, 100.0, 30.0)
+        for w in wps:
+            assert abs(w["x"] / 1e7 - 33.4445) < 0.02
+            assert abs(w["y"] / 1e7 + 117.5843) < 0.02
 
-    def test_unknown_pattern_falls_back_to_hover(self):
-        assert make_pattern("nonsense").name == "hover"
-
-    def test_set_pattern_rejects_unknown(self):
-        sim = SimulatedFC()
-        with pytest.raises(ValueError):
-            sim.set_pattern("nonsense")
-
-    def test_set_pattern_swaps_implementation(self):
+    def test_setting_a_pattern_loads_a_mission(self):
         sim = SimulatedFC(pattern="circle")
         sim.set_pattern("survey")
         assert sim.pattern_name == "survey"
-        assert sim._pattern.name == "survey"
+        assert len(sim._mission) > 1
+
+    def test_unknown_pattern_rejected(self):
+        with pytest.raises(ValueError):
+            SimulatedFC().set_pattern("loop-de-loop")
 
 
 class TestFlightDynamics:
+    """The model, not a script. Position comes from velocity; nothing jumps."""
+
+    def test_arming_does_not_put_it_in_the_air(self):
+        """The bug this replaced: arming after a landing teleported the
+        aircraft onto wherever the pattern's clock had reached."""
+        sim = SimulatedFC()
+        sim.set_armed(True)
+        fly_for(sim, 3)
+        assert sim._state.alt_agl == pytest.approx(0.0, abs=0.01)
+        assert sim._state.speed == pytest.approx(0.0, abs=0.01)
+
     def test_disarmed_vehicle_does_not_move(self):
-        sim = SimulatedFC(pattern="circle")
+        sim = SimulatedFC()
         start = (sim._state.lat, sim._state.lon)
-        for i in range(100):
-            sim._step(0.1, i * 0.1)
+        fly_for(sim, 5)
         assert (sim._state.lat, sim._state.lon) == start
 
-    def test_armed_vehicle_climbs_to_target(self):
-        sim = SimulatedFC(alt=50.0)
-        sim.set_armed(True)
-        for i in range(400):
-            sim._step(0.1, i * 0.1)
-        assert sim._state.alt_agl == pytest.approx(50.0, abs=1.0)
-
-    def test_disarming_in_flight_sinks_to_ground(self):
+    def test_takeoff_climbs_from_where_it_stands(self):
         sim = SimulatedFC()
         sim.set_armed(True)
-        sim._state.alt_agl = 50.0
-        sim.set_armed(False)
+        sim._handle_inbound(command_long(CMD_NAV_TAKEOFF, p7=30.0), "t")
+        here = (sim._state.lat, sim._state.lon)
+        fly_for(sim, 40)
+        assert sim._state.alt_agl == pytest.approx(30.0, abs=1.5)
+        # Straight up: it should not have wandered.
+        assert dist_m(sim, *here) < 2.0
+
+    def test_climb_rate_is_bounded(self):
+        sim = SimulatedFC()
+        sim.set_armed(True)
+        sim._handle_inbound(command_long(CMD_NAV_TAKEOFF, p7=100.0), "t")
         for i in range(200):
             sim._step(0.1, i * 0.1)
-        assert sim._state.alt_agl == 0.0
+            assert sim._state.climb < 4.0, "climbing faster than any multirotor"
 
-    def test_altitude_never_goes_negative(self):
-        sim = SimulatedFC()
-        sim._state.alt_agl = 1.0
-        for i in range(100):
+    def test_speed_is_bounded(self):
+        sim = SimulatedFC(radius=200.0)
+        sim.fly(30.0)
+        for i in range(3000):
             sim._step(0.1, i * 0.1)
+            assert sim._state.speed <= MAX_SPEED + 0.5
+
+    def test_it_accelerates_rather_than_jumping(self):
+        sim = SimulatedFC(radius=150.0)
+        sim.fly(30.0)
+        fly_for(sim, 25)          # get airborne and moving
+        prev = (sim._state.lat, sim._state.lon)
+        sim._step(0.1, 0.0)
+        # One tick at 5 m/s is half a metre. Anything larger is a teleport.
+        assert dist_m(sim, *prev) < 1.0
+
+    def test_landing_descends_and_disarms(self):
+        sim = SimulatedFC()
+        sim.set_armed(True)
+        sim._handle_inbound(command_long(CMD_NAV_TAKEOFF, p7=20.0), "t")
+        fly_for(sim, 40)
+        assert sim._state.alt_agl > 15
+
+        sim._handle_inbound(command_long(CMD_NAV_LAND), "t")
+        fly_for(sim, 90)
+        assert sim._state.alt_agl == pytest.approx(0.0, abs=0.1)
+        assert sim._state.armed is False, "should disarm itself after landing"
+
+    def test_it_lands_where_it_was_flying(self):
+        """Landing is a descent, not a return to the origin."""
+        sim = SimulatedFC(radius=120.0)
+        sim.fly(30.0)
+        fly_for(sim, 60)
+        before = (sim._state.lat, sim._state.lon)
+        sim._handle_inbound(command_long(CMD_NAV_LAND), "t")
+        fly_for(sim, 120)
+        assert sim._state.alt_agl == pytest.approx(0.0, abs=0.1)
+        assert dist_m(sim, *before) < 15.0
+
+    def test_land_then_rearm_continues_from_there(self):
+        """Exactly the reported bug: it used to reappear somewhere else."""
+        sim = SimulatedFC(radius=120.0)
+        sim.fly(30.0)
+        fly_for(sim, 60)
+        sim._handle_inbound(command_long(CMD_NAV_LAND), "t")
+        fly_for(sim, 120)
+        landed = (sim._state.lat, sim._state.lon)
+        assert sim._state.armed is False
+
+        sim._handle_inbound(command_long(CMD_COMPONENT_ARM_DISARM, p1=1.0), "t")
+        fly_for(sim, 5)
+        assert sim._state.armed is True
+        assert dist_m(sim, *landed) < 1.0, "re-arming moved the aircraft"
+        assert sim._state.alt_agl == pytest.approx(0.0, abs=0.05)
+
+    def test_altitude_never_negative(self):
+        sim = SimulatedFC()
+        sim.set_armed(True)
+        sim._handle_inbound(command_long(CMD_NAV_LAND), "t")
+        fly_for(sim, 30)
         assert sim._state.alt_agl >= 0.0
 
-    def test_land_mode_disarms_on_touchdown(self):
+    def test_rtl_returns_home_then_lands(self):
+        sim = SimulatedFC(radius=150.0)
+        sim.fly(30.0)
+        fly_for(sim, 80)
+        assert dist_m(sim, sim._state.home_lat, sim._state.home_lon) > 20
+
+        sim._handle_inbound(command_long(176, p1=1, p2=MODE_RTL), "t")
+        fly_for(sim, 300)
+        assert dist_m(sim, sim._state.home_lat, sim._state.home_lon) < 10
+        assert sim._state.alt_agl == pytest.approx(0.0, abs=0.5)
+
+    def test_heading_follows_the_track(self):
+        import math
+        sim = SimulatedFC(radius=150.0)
+        sim.fly(30.0)
+        fly_for(sim, 60)
+        s = sim._state
+        if s.speed > 1.0:
+            want = math.degrees(math.atan2(s.ve, s.vn)) % 360
+            err = abs((want - s.heading + 540) % 360 - 180)
+            assert err < 25, f"heading {s.heading} vs track {want}"
+
+    def test_heading_does_not_jump(self):
+        """The yaw rate is bounded, so heading cannot spin."""
+        sim = SimulatedFC(radius=100.0)
+        sim.fly(30.0)
+        fly_for(sim, 25)
+        prev = sim._state.heading
+        for i in range(400):
+            sim._step(0.1, i * 0.1)
+            delta = abs((sim._state.heading - prev + 540) % 360 - 180)
+            assert delta <= 12.0, f"heading jumped {delta} deg in one tick"
+            prev = sim._state.heading
+
+    def test_battery_is_infinite(self):
+        """The one deliberate departure from realism, by request."""
+        sim = SimulatedFC()
+        sim.fly(30.0)
+        fly_for(sim, 600)
+        assert sim._state.battery_pct == pytest.approx(100.0)
+
+    def test_auto_advances_through_the_plan(self):
+        sim = SimulatedFC(radius=60.0)
+        sim.fly(25.0)
+        fly_for(sim, 200)
+        assert sim._state.mission_index > 0, "never reached a waypoint"
+
+
+class TestArmingRules:
+    def test_disarm_refused_in_flight(self):
+        """ArduCopter refuses; dropping out of the sky is not a UI action."""
         sim = SimulatedFC()
         sim.set_armed(True)
-        sim._state.alt_agl = 20.0
-        sim._state.mode = MODE_LAND
-        for i in range(300):
-            sim._step(0.1, i * 0.1)
-        assert not sim._state.armed
-        assert sim._state.alt_agl == pytest.approx(0.0, abs=0.2)
+        sim._handle_inbound(command_long(CMD_NAV_TAKEOFF, p7=25.0), "t")
+        fly_for(sim, 40)
+        assert sim._state.alt_agl > 10
 
-    def test_battery_drains_only_while_armed(self):
+        sim._handle_inbound(command_long(CMD_COMPONENT_ARM_DISARM, p1=0.0), "t")
+        assert sim._state.armed is True, "disarmed itself in mid-air"
+
+    def test_disarm_allowed_on_the_ground(self):
         sim = SimulatedFC()
-        for i in range(100):
-            sim._step(0.1, i * 0.1)
-        assert sim._state.battery_pct == 100.0
+        sim._handle_inbound(command_long(CMD_COMPONENT_ARM_DISARM, p1=1.0), "t")
+        assert sim._state.armed is True
+        sim._handle_inbound(command_long(CMD_COMPONENT_ARM_DISARM, p1=0.0), "t")
+        assert sim._state.armed is False
 
+    def test_arm_refused_without_a_gps_fix(self):
+        sim = SimulatedFC()
+        sim._state.fix_type = 1
+        sim._handle_inbound(command_long(CMD_COMPONENT_ARM_DISARM, p1=1.0), "t")
+        assert sim._state.armed is False
+
+    def test_takeoff_refused_when_already_flying(self):
+        sim = SimulatedFC()
         sim.set_armed(True)
-        sim._state.alt_agl = 10.0
-        for i in range(100):
-            sim._step(0.1, i * 0.1)
-        assert sim._state.battery_pct < 100.0
-
-    def test_battery_floors_at_zero(self):
-        sim = SimulatedFC()
-        sim.set_armed(True)
-        sim.set_battery(0.1)
-        for i in range(200):
-            sim._step(0.1, i * 0.1)
-        assert sim._state.battery_pct == 0.0
-
-    def test_set_battery_clamps(self):
-        sim = SimulatedFC()
-        sim.set_battery(500)
-        assert sim._state.battery_pct == 100.0
-        sim.set_battery(-10)
-        assert sim._state.battery_pct == 0.0
-
-    def test_set_speed_clamps(self):
-        sim = SimulatedFC()
-        sim.set_speed(1000)
-        assert sim.speed == 30.0
-        sim.set_speed(0)
-        assert sim.speed == 0.5
-
-    def test_set_radius_clamps(self):
-        sim = SimulatedFC()
-        sim.set_radius(99999)
-        assert sim.radius == 2000.0
-        sim.set_radius(1)
-        assert sim.radius == 10.0
+        sim._handle_inbound(command_long(CMD_NAV_TAKEOFF, p7=25.0), "t")
+        fly_for(sim, 40)
+        alt = sim._state.alt_agl
+        sim._handle_inbound(command_long(CMD_NAV_TAKEOFF, p7=80.0), "t")
+        fly_for(sim, 5)
+        assert sim._state.target_alt == pytest.approx(25.0), \
+            "a second takeoff re-targeted an airborne aircraft"
 
 
 class TestCommandHandling:
@@ -248,9 +348,11 @@ class TestCommandHandling:
         sim._handle_inbound(command_long(CMD_COMPONENT_ARM_DISARM, p1=0.0), "test")
         assert not sim._state.armed
 
-    def test_arm_denied_on_flat_battery(self):
+    def test_arm_denied_without_a_fix(self):
+        """Battery is infinite by request, so the prearm that still bites is
+        the GPS one."""
         sim = SimulatedFC()
-        sim.set_battery(2)
+        sim._state.fix_type = 1
         sim._handle_inbound(command_long(CMD_COMPONENT_ARM_DISARM, p1=1.0), "test")
         assert not sim._state.armed
 

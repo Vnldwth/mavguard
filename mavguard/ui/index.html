@@ -1807,8 +1807,13 @@ function processMsg(msgId, buf, payloadStart, payloadLen, frameStart) {
     state.yaw = dv.getFloat32(12, true) * 180 / Math.PI;
   }
   else if (msgId === VFR_HUD && payloadLen >= 20) {
+    // Wire layout is size-sorted: airspeed, groundspeed, alt, climb (floats
+    // 0-15), then heading (int16) at 16 and throttle at 18. Reading heading
+    // at 8 lands in the middle of the altitude float, whose low mantissa
+    // bytes churn as the aircraft moves — which renders as a heading
+    // spinning fast and at random rather than as an obvious error.
     state.speed = dv.getFloat32(4, true);
-    state.heading = ((dv.getInt16(8, true) % 360) + 360) % 360;
+    state.heading = ((dv.getInt16(16, true) % 360) + 360) % 360;
   }
   else if (msgId === SYS_STATUS && payloadLen >= 31) {
     const batt = dv.getInt8(30);
