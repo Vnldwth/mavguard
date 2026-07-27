@@ -63,8 +63,8 @@ allow_remote_control = true
 # service other hosts should dial directly.
 bind = "127.0.0.1"
 port = 5762
-lat = 33.9425
-lon = -118.4081
+lat = 33.4445   # Richard T. Steed Memorial Park, San Clemente CA
+lon = -117.5843
 alt = 50.0
 pattern = "circle"   # hover | circle | survey | figure8
 speed = 5.0

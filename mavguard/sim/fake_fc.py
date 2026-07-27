@@ -308,7 +308,7 @@ class SimulatedFC:
     """
 
     def __init__(self, port: int = 5762, bind: str = "127.0.0.1",
-                 lat: float = 33.9425, lon: float = -118.4081,
+                 lat: float = 33.4445, lon: float = -117.5843,
                  alt: float = 50.0, pattern: str = "circle",
                  speed: float = 5.0, radius: float = 100.0,
                  sys_id: int = 1):
@@ -816,8 +816,9 @@ def main() -> None:
     p = argparse.ArgumentParser(description="Fake MAVLink flight controller")
     p.add_argument("--port", type=int, default=5762)
     p.add_argument("--bind", default="0.0.0.0")
-    p.add_argument("--lat", type=float, default=33.9425)
-    p.add_argument("--lon", type=float, default=-118.4081)
+    p.add_argument("--lat", type=float, default=33.4445,
+               help="home latitude (default: Richard T. Steed Memorial Park, San Clemente CA)")
+    p.add_argument("--lon", type=float, default=-117.5843)
     p.add_argument("--alt", type=float, default=50.0)
     p.add_argument("--pattern", choices=list(PATTERNS), default="circle")
     p.add_argument("--speed", type=float, default=5.0)

@@ -141,8 +141,9 @@ class SimConfig:
     allow_remote_control: bool = True
     bind: str = "127.0.0.1"
     port: int = 5762
-    lat: float = 33.9425
-    lon: float = -118.4081
+    # Richard T. Steed Memorial Park, San Clemente CA — open playing fields, a plausible flying site.
+    lat: float = 33.4445
+    lon: float = -117.5843
     alt: float = 50.0
     pattern: str = "circle"
     speed: float = 5.0

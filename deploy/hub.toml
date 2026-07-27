@@ -29,3 +29,19 @@ required = true
 issuer = "https://auth.example.com/application/o/mavguard/"
 client_id = "25fQzlYswB0Ch3LwtWSLcmYW4EpT1ZZwXTOPofoy"
 scopes = ["openid", "profile", "email", "groups"]
+
+# Map imagery. Best-effort: the hub fetches tiles on demand and keeps them,
+# so a site that was online once still has imagery later. A tile it can't get
+# is a 404 and the map falls back to a grid — imagery never blocks telemetry.
+#
+# The layer list is a whitelist. Without it this endpoint would forward
+# wherever a caller pointed it.
+#
+# Note tile requests reveal roughly where an aircraft is. Routing them through
+# the hub means the provider sees the hub rather than every operator; set
+# enabled = false if even that is too much.
+[tiles]
+enabled = true
+cache_dir = "/var/lib/mavguard-hub/tiles"
+cache_max_mb = 512
+timeout_s = 10.0

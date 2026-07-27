@@ -26,11 +26,13 @@ from pathlib import Path
 
 from urllib.parse import quote
 
-from aiohttp import ClientError, ClientSession, WSMsgType, web
+from aiohttp import ClientError, ClientSession, ClientTimeout, WSMsgType, web
 
 from mavguard.hub.logstore import LogConfig, LogStore
 from mavguard.hub.registry import DeviceRegistry
 from mavguard.hub.session import DeviceSession, LinkState
+from mavguard.hub.tiles import (
+    USER_AGENT, TileCache, TileConfig, validate as validate_tile)
 
 log = logging.getLogger(__name__)
 
@@ -73,6 +75,7 @@ class HubConfig:
     allow_device_edit: bool = True
     log: LogConfig = field(default_factory=LogConfig)
     auth: AuthInfo = field(default_factory=AuthInfo)
+    tiles: TileConfig = field(default_factory=TileConfig)
 
 
 class Hub:
@@ -80,6 +83,7 @@ class Hub:
         self._config = config
         self._registry = DeviceRegistry(config.registry_file)
         self._logs = LogStore(config.log)
+        self._tiles = TileCache(config.tiles)
         self._sessions: dict[str, DeviceSession] = {}
 
         self._app = web.Application()
@@ -99,6 +103,7 @@ class Hub:
         # The OAuth provider redirects back here; the page finishes the flow.
         self._app.router.add_get("/auth/callback", self._serve_ui)
         self._app.router.add_get("/api/devices/{device_id}/log", self._api_log)
+        self._app.router.add_get("/api/tiles/{layer}/{z}/{x}/{y}", self._api_tile)
         self._app.router.add_get("/hub", self._ws_hub)
         self._app.router.add_get("/device/{device_id}/mavlink", self._ws_mavlink)
         self._app.router.add_get("/device/{device_id}/control", self._ws_control)
@@ -217,6 +222,52 @@ class Hub:
             "days": device_log.days(),
             "records": records,
         })
+
+    async def _api_tile(self, request: web.Request) -> web.StreamResponse:
+        """Serve a map tile from cache, fetching it upstream if we can.
+
+        Imagery is a convenience. A miss with no network is a 404 and the map
+        draws a grid — it must never delay or break the telemetry view.
+        """
+        cfg = self._config.tiles
+        if not cfg.enabled:
+            return web.Response(status=404, text="tiles disabled")
+
+        layer = request.match_info["layer"]
+        try:
+            z = int(request.match_info["z"])
+            x = int(request.match_info["x"])
+            y = int(request.match_info["y"])
+        except ValueError:
+            return web.Response(status=400, text="bad tile coordinates")
+
+        # The whitelist is what stops this being an open forward proxy.
+        err = validate_tile(layer, z, x, y, cfg.layers)
+        if err:
+            return web.Response(status=400, text=err)
+
+        headers = {"Cache-Control": "public, max-age=604800"}
+
+        cached = self._tiles.read(layer, z, x, y)
+        if cached is not None:
+            return web.Response(body=cached, content_type="image/png",
+                                headers={**headers, "X-Tile-Cache": "hit"})
+
+        url = cfg.layers[layer].format(z=z, x=x, y=y)
+        try:
+            async with ClientSession(
+                    timeout=ClientTimeout(total=cfg.timeout_s)) as http:
+                async with http.get(url, headers={"User-Agent": USER_AGENT}) as resp:
+                    if resp.status != 200:
+                        return web.Response(status=404, text="tile unavailable")
+                    data = await resp.read()
+        except (ClientError, OSError, asyncio.TimeoutError) as e:
+            log.debug("Tile fetch failed %s: %s", url, e)
+            return web.Response(status=404, text="tile unreachable")
+
+        self._tiles.write(layer, z, x, y, data)
+        return web.Response(body=data, content_type="image/png",
+                            headers={**headers, "X-Tile-Cache": "miss"})
 
     # ── hub control channel ──────────────────────────────────────
 
@@ -372,6 +423,8 @@ class Hub:
             while True:
                 await asyncio.sleep(self._config.prune_interval_s)
                 self._logs.prune_all()
+                if self._config.tiles.enabled:
+                    self._tiles.prune()
         except asyncio.CancelledError:
             pass
 

@@ -48,3 +48,24 @@ async def test_browser_mission_round_trips_through_the_simulator(unused_tcp_port
     assert result["match"] is True, "a field changed in transit"
     assert len(sim._mission) == 4
     assert [i["command"] for i in sim._mission] == [22, 16, 16, 21]
+
+
+MERCATOR = Path(__file__).parent / "js" / "mercator_check.js"
+
+
+def test_web_mercator_projection_matches_reference():
+    """The map's projection has to be the same one the tiles are cut on.
+
+    A projection that is merely close renders the aircraft slightly off its
+    real position over the imagery — which looks entirely plausible and is
+    wrong, so the checks are exact round-trips and known scale constants
+    rather than eyeballing.
+    """
+    out = subprocess.run(["node", str(MERCATOR)], capture_output=True,
+                         timeout=60)
+    assert out.returncode == 0, out.stderr.decode()[:800]
+    results = json.loads(out.stdout.decode())
+    failures = [r for r in results if not r["pass"]]
+    assert not failures, "; ".join(
+        f"{r['name']}: {r.get('detail', '')}" for r in failures)
+    assert len(results) >= 25

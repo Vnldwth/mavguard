@@ -29,7 +29,7 @@ services:
       /ardupilot/Tools/autotest/sim_vehicle.py
       --vehicle ArduCopter
       --frame quad
-      --custom-location=33.9425,-118.4081,20,0
+      --custom-location=33.4445,-117.5843,30,0
       --no-rebuild
       --no-mavproxy
       --speedup 1

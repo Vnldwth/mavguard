@@ -11,6 +11,7 @@ from pathlib import Path
 
 from mavguard.hub.logstore import LogConfig
 from mavguard.hub.server import AuthInfo, Hub, HubConfig
+from mavguard.hub.tiles import TileConfig
 
 if sys.version_info >= (3, 11):
     import tomllib
@@ -30,8 +31,9 @@ def load_hub_config(path: Path) -> HubConfig:
     hub_raw = raw.get("hub", {})
     log_raw = raw.get("log", {})
     auth_raw = raw.get("auth", {})
+    tiles_raw = raw.get("tiles", {})
 
-    known = set(HubConfig.__dataclass_fields__) - {"log", "auth"}
+    known = set(HubConfig.__dataclass_fields__) - {"log", "auth", "tiles"}
     cfg = HubConfig(**{k: v for k, v in hub_raw.items() if k in known})
     if log_raw:
         log_known = set(LogConfig.__dataclass_fields__)
@@ -39,6 +41,10 @@ def load_hub_config(path: Path) -> HubConfig:
     if auth_raw:
         auth_known = set(AuthInfo.__dataclass_fields__)
         cfg.auth = AuthInfo(**{k: v for k, v in auth_raw.items() if k in auth_known})
+    if tiles_raw:
+        tile_known = set(TileConfig.__dataclass_fields__)
+        cfg.tiles = TileConfig(**{k: v for k, v in tiles_raw.items()
+                                  if k in tile_known})
     return cfg
 
 

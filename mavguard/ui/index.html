@@ -57,6 +57,15 @@ html,body{height:100%;font-family:var(--font);background:var(--bg);color:var(--t
 .attitude-marks{position:absolute;inset:0;z-index:4}
 .pitch-line{position:absolute;left:50%;transform:translateX(-50%);height:1px;background:rgba(255,255,255,0.3)}
 
+/* Map layers */
+.layer-switch{position:absolute;top:10px;right:10px;display:flex;gap:0;background:rgba(17,24,39,0.9);border:1px solid var(--border);border-radius:5px;overflow:hidden;backdrop-filter:blur(8px)}
+.layer-btn{font-family:var(--font);font-size:10px;font-weight:600;padding:5px 9px;background:transparent;border:none;border-right:1px solid var(--border);color:var(--text3);cursor:pointer}
+.layer-btn:last-child{border-right:none}
+.layer-btn:hover{color:var(--text)}
+.layer-btn.active{background:var(--accent-dim);color:var(--accent)}
+.tile-status{position:absolute;top:40px;right:10px;font-family:var(--mono);font-size:10px;color:var(--text3);background:rgba(17,24,39,0.85);padding:2px 6px;border-radius:3px}
+.tile-status:empty{display:none}
+
 /* Map */
 .map-canvas{width:100%;height:100%;background:#0d1117}
 .map-overlay{position:absolute;bottom:12px;left:12px;background:rgba(17,24,39,0.9);border:1px solid var(--border);border-radius:6px;padding:8px 12px;font-family:var(--mono);font-size:11px;color:var(--text2);backdrop-filter:blur(8px)}
@@ -284,7 +293,13 @@ html,body{height:100%;font-family:var(--font);background:var(--bg);color:var(--t
 
   <div class="map-area">
     <canvas class="map-canvas" id="map"></canvas>
+    <div class="layer-switch">
+      <button class="layer-btn" data-layer="satellite" onclick="setTileLayer('satellite')">Satellite</button>
+      <button class="layer-btn" data-layer="street" onclick="setTileLayer('street')">Street</button>
+      <button class="layer-btn" data-layer="none" onclick="setTileLayer('none')">None</button>
+    </div>
     <div class="map-overlay" id="map-info">No position data</div>
+    <div class="tile-status" id="tile-status"></div>
   </div>
 
   <div class="control-panel">
@@ -740,7 +755,10 @@ let allowDeviceEdit = true;
 async function detectMode() {
   let mode = 'direct';
   try {
-    const r = await fetch('api/mode', {cache: 'no-store'});
+    // Root-absolute: after the OIDC redirect the page is at /auth/callback,
+    // and a relative 'api/mode' would resolve to /auth/api/mode and 404 —
+    // which silently drops the UI into direct mode and hides the device list.
+    const r = await fetch('/api/mode', {cache: 'no-store'});
     if (r.ok) {
       const info = await r.json();
       mode = info.mode === 'hub' ? 'hub' : 'direct';
@@ -1080,7 +1098,7 @@ function resetVehicleState() {
 }
 
 function downloadLog(id) {
-  window.open(`api/devices/${encodeURIComponent(id)}/log?format=jsonl`, '_blank');
+  window.open(`/api/devices/${encodeURIComponent(id)}/log?format=jsonl`, '_blank');
 }
 
 // --- Device add/edit dialog ---
@@ -1811,69 +1829,224 @@ const mapCtx = mapCanvas.getContext('2d');
 let mapCenter = null;
 let mapZoom = 17;
 
+// --- Map tiles ---
+//
+// Best-effort imagery: fetch when it's reachable, fall back to the grid when
+// it isn't. Telemetry never waits on a tile, and a failed tile is a blank
+// square rather than a broken map.
+//
+// Worth knowing: every tile request tells the tile provider roughly where the
+// aircraft is. In hub mode they go through the hub, which caches them — so
+// the provider sees the hub, not each operator, and a site that was online
+// once still has imagery later.
+
+const TILE_LAYERS = {
+  satellite: {label: 'Satellite', max: 19,
+    url: z => `https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}`},
+  street: {label: 'Street', max: 19,
+    url: z => `https://tile.openstreetmap.org/{z}/{x}/{y}.png`},
+  none: {label: 'None', max: 22, url: null},
+};
+
+let tileLayer = localStorage.getItem('mavguard.tileLayer') || 'satellite';
+const tileCache = new Map();          // key -> Image | 'failed'
+const TILE_CACHE_MAX = 400;
+
+function tileUrl(layer, z, x, y) {
+  // In hub mode the hub proxies and caches; elsewhere go direct.
+  if (appMode === 'hub') return `/api/tiles/${layer}/${z}/${x}/${y}`;
+  const tmpl = TILE_LAYERS[layer]?.url?.(z);
+  return tmpl ? tmpl.replace('{z}', z).replace('{x}', x).replace('{y}', y) : null;
+}
+
+function getTile(layer, z, x, y) {
+  const key = `${layer}/${z}/${x}/${y}`;
+  const hit = tileCache.get(key);
+  if (hit) return hit === 'failed' ? null : (hit.complete ? hit : null);
+
+  const url = tileUrl(layer, z, x, y);
+  if (!url) return null;
+
+  const img = new Image();
+  img.crossOrigin = 'anonymous';
+  img.onload = () => { scheduleMapDraw(); };
+  img.onerror = () => { tileCache.set(key, 'failed'); };
+  img.src = url;
+  tileCache.set(key, img);
+
+  // Bound the cache so a long pan doesn't grow without limit.
+  if (tileCache.size > TILE_CACHE_MAX) {
+    const oldest = tileCache.keys().next().value;
+    tileCache.delete(oldest);
+  }
+  return null;
+}
+
+let mapDrawPending = false;
+function scheduleMapDraw() {
+  if (mapDrawPending) return;
+  mapDrawPending = true;
+  requestAnimationFrame(() => { mapDrawPending = false; drawMap(); });
+}
+
+function drawTiles(w, h, z, originX, originY) {
+  const layer = TILE_LAYERS[tileLayer];
+  const tz = Math.max(0, Math.min(layer.max, Math.round(z)));
+  const scale = Math.pow(2, z - tz);
+  const size = TILE_SIZE * scale;
+
+  // Which tiles cover the viewport at the tile zoom?
+  const wx0 = originX / Math.pow(2, z - tz), wy0 = originY / Math.pow(2, z - tz);
+  const x0 = Math.floor(wx0 / TILE_SIZE), y0 = Math.floor(wy0 / TILE_SIZE);
+  const x1 = Math.floor((wx0 + w / scale) / TILE_SIZE);
+  const y1 = Math.floor((wy0 + h / scale) / TILE_SIZE);
+  const n = Math.pow(2, tz);
+
+  let drawn = 0, missing = 0;
+  for (let ty = y0; ty <= y1; ty++) {
+    if (ty < 0 || ty >= n) continue;
+    for (let tx = x0; tx <= x1; tx++) {
+      const wrapped = ((tx % n) + n) % n;     // wrap across the antimeridian
+      const img = getTile(tileLayer, tz, wrapped, ty);
+      const px = tx * TILE_SIZE * scale - originX;
+      const py = ty * TILE_SIZE * scale - originY;
+      if (img) {
+        // +1 avoids hairline seams between tiles from sub-pixel rounding.
+        mapCtx.drawImage(img, px, py, size + 1, size + 1);
+        drawn++;
+      } else {
+        missing++;
+      }
+    }
+  }
+
+  // Nothing arrived — show the grid rather than an empty void.
+  if (drawn === 0) drawGrid(w, h);
+  else if (missing) {
+    mapCtx.fillStyle = 'rgba(13,17,23,0.25)';
+  }
+  updateTileStatus(drawn, missing);
+}
+
+function updateTileStatus(drawn, missing) {
+  const el = document.getElementById('tile-status');
+  if (!el) return;
+  if (tileLayer === 'none') { el.textContent = ''; return; }
+  el.textContent = drawn === 0 ? 'imagery unavailable'
+                 : missing ? `${missing} tile${missing === 1 ? '' : 's'} loading…` : '';
+}
+
+function setTileLayer(name) {
+  tileLayer = name;
+  localStorage.setItem('mavguard.tileLayer', name);
+  document.querySelectorAll('.layer-btn').forEach(b =>
+    b.classList.toggle('active', b.dataset.layer === name));
+  drawMap();
+}
+
+// --- Web Mercator ---
+//
+// The map used a flat metres-per-pixel approximation, which is fine on its
+// own but cannot line up with map tiles: tiles are cut on the Web Mercator
+// grid, so anything overlaid on them has to use the same projection or the
+// aircraft drifts off its actual position as you pan or change latitude.
+
+const TILE_SIZE = 256;
+
+function lonToWorldX(lon, z) {
+  return (lon + 180) / 360 * TILE_SIZE * Math.pow(2, z);
+}
+
+function latToWorldY(lat, z) {
+  const s = Math.sin(lat * Math.PI / 180);
+  const clamped = Math.max(-0.9999, Math.min(0.9999, s));
+  return (0.5 - Math.log((1 + clamped) / (1 - clamped)) / (4 * Math.PI))
+         * TILE_SIZE * Math.pow(2, z);
+}
+
+function worldXToLon(x, z) {
+  return x / (TILE_SIZE * Math.pow(2, z)) * 360 - 180;
+}
+
+function worldYToLat(y, z) {
+  const n = Math.PI - 2 * Math.PI * y / (TILE_SIZE * Math.pow(2, z));
+  return 180 / Math.PI * Math.atan(0.5 * (Math.exp(n) - Math.exp(-n)));
+}
+
+// Metres per pixel at a given latitude and zoom — used for the scale bar.
+function metresPerPixel(lat, z) {
+  return 156543.03392804097 * Math.cos(lat * Math.PI / 180) / Math.pow(2, z);
+}
+
 function drawMap() {
   const rect = mapCanvas.parentElement.getBoundingClientRect();
   mapCanvas.width = rect.width * devicePixelRatio;
   mapCanvas.height = rect.height * devicePixelRatio;
   mapCanvas.style.width = rect.width + 'px';
   mapCanvas.style.height = rect.height + 'px';
-  mapCtx.scale(devicePixelRatio, devicePixelRatio);
+  mapCtx.setTransform(devicePixelRatio, 0, 0, devicePixelRatio, 0, 0);
 
   const w = rect.width, h = rect.height;
-
-  // Dark grid background
   mapCtx.fillStyle = '#0d1117';
   mapCtx.fillRect(0, 0, w, h);
 
   // Centre on the vehicle, or on the plan when there's no fix yet — you
   // should still be able to lay out waypoints on the bench.
-  if (state.lat === 0 && state.lon === 0) {
-    if (!mission.length) {
-      mapCtx.fillStyle = '#64748b';
-      mapCtx.font = '14px -apple-system, sans-serif';
-      mapCtx.textAlign = 'center';
-      mapCtx.fillText('Waiting for GPS fix...', w/2, h/2);
-      return;
-    }
-    mapCenter = {lat: mission[0].lat, lon: mission[0].lon};
-  } else {
-    mapCenter = {lat: state.lat, lon: state.lon};
+  const hasFix = !(state.lat === 0 && state.lon === 0);
+  if (!hasFix && !mission.length) {
+    mapCtx.fillStyle = '#64748b';
+    mapCtx.font = '14px -apple-system, sans-serif';
+    mapCtx.textAlign = 'center';
+    mapCtx.fillText('Waiting for GPS fix…', w / 2, h / 2);
+    document.getElementById('map-info').textContent = 'No position';
+    mapProjection = null;
+    return;
   }
-  const scale = 156543.03392 * Math.cos(mapCenter.lat * Math.PI / 180) / Math.pow(2, mapZoom);
-  const mPerPx = scale;
+  mapCenter = hasFix ? {lat: state.lat, lon: state.lon}
+                     : {lat: mission[0].lat, lon: mission[0].lon};
 
-  // Grid lines
-  mapCtx.strokeStyle = '#1e293b';
-  mapCtx.lineWidth = 1;
-  const gridSpacing = 50; // px
-  for (let x = 0; x < w; x += gridSpacing) {
-    mapCtx.beginPath(); mapCtx.moveTo(x, 0); mapCtx.lineTo(x, h); mapCtx.stroke();
-  }
-  for (let y = 0; y < h; y += gridSpacing) {
-    mapCtx.beginPath(); mapCtx.moveTo(0, y); mapCtx.lineTo(w, y); mapCtx.stroke();
-  }
+  const z = mapZoom;
+  const cx = lonToWorldX(mapCenter.lon, z), cy = latToWorldY(mapCenter.lat, z);
+  const originX = cx - w / 2, originY = cy - h / 2;
 
-  function toScreen(lat, lon) {
-    const dx = (lon - mapCenter.lon) * 111320 * Math.cos(mapCenter.lat * Math.PI / 180) / mPerPx;
-    const dy = (mapCenter.lat - lat) * 110540 / mPerPx;
-    return {x: w/2 + dx, y: h/2 + dy};
-  }
+  const toScreen = (lat, lon) => ({
+    x: lonToWorldX(lon, z) - originX,
+    y: latToWorldY(lat, z) - originY,
+  });
 
   // Clicking the map has to become a coordinate, so keep the inverse around.
   mapProjection = {
     invert(px, py) {
-      const lat = mapCenter.lat - (py - h/2) * mPerPx / 110540;
-      const lon = mapCenter.lon + (px - w/2) * mPerPx /
-                  (111320 * Math.cos(mapCenter.lat * Math.PI / 180));
-      return {lat, lon};
+      return {lat: worldYToLat(originY + py, z), lon: worldXToLon(originX + px, z)};
     }
   };
 
-  // Mission path, drawn under the vehicle so the aircraft stays readable.
+  const mPerPx = metresPerPixel(mapCenter.lat, z);
+
+  if (tileLayer === 'none') {
+    drawGrid(w, h);
+  } else {
+    drawTiles(w, h, z, originX, originY);
+  }
+
+  // Trail
+  if (trail.length > 1) {
+    mapCtx.strokeStyle = tileLayer === 'none'
+      ? 'rgba(59, 130, 246, 0.5)' : 'rgba(96, 165, 250, 0.95)';
+    mapCtx.lineWidth = 2;
+    mapCtx.beginPath();
+    trail.forEach((pt, i) => {
+      const q = toScreen(pt.lat, pt.lon);
+      i === 0 ? mapCtx.moveTo(q.x, q.y) : mapCtx.lineTo(q.x, q.y);
+    });
+    mapCtx.stroke();
+  }
+
+  // Mission path, under the vehicle so the aircraft stays readable.
   if (mission.length) {
-    mapCtx.strokeStyle = 'rgba(168, 85, 247, 0.75)';
-    mapCtx.lineWidth = 1.5;
-    mapCtx.setLineDash([5, 4]);
+    mapCtx.strokeStyle = 'rgba(168, 85, 247, 0.9)';
+    mapCtx.lineWidth = 2;
+    mapCtx.setLineDash([6, 4]);
     mapCtx.beginPath();
     mission.forEach((it, i) => {
       const q = toScreen(it.lat, it.lon);
@@ -1885,11 +2058,14 @@ function drawMap() {
     mission.forEach((it, i) => {
       const q = toScreen(it.lat, it.lon);
       mapCtx.fillStyle = '#a855f7';
+      mapCtx.strokeStyle = 'rgba(0,0,0,0.55)';
+      mapCtx.lineWidth = 2;
       mapCtx.beginPath();
-      mapCtx.arc(q.x, q.y, 7, 0, Math.PI * 2);
+      mapCtx.arc(q.x, q.y, 8, 0, Math.PI * 2);
       mapCtx.fill();
+      mapCtx.stroke();
       mapCtx.fillStyle = '#fff';
-      mapCtx.font = 'bold 9px -apple-system, sans-serif';
+      mapCtx.font = 'bold 10px -apple-system, sans-serif';
       mapCtx.textAlign = 'center';
       mapCtx.textBaseline = 'middle';
       mapCtx.fillText(String(i), q.x, q.y);
@@ -1897,31 +2073,17 @@ function drawMap() {
     mapCtx.textBaseline = 'alphabetic';
   }
 
-  // Trail
-  if (trail.length > 1) {
-    mapCtx.strokeStyle = 'rgba(59, 130, 246, 0.5)';
-    mapCtx.lineWidth = 2;
-    mapCtx.beginPath();
-    const p0 = toScreen(trail[0].lat, trail[0].lon);
-    mapCtx.moveTo(p0.x, p0.y);
-    for (let i = 1; i < trail.length; i++) {
-      const p = toScreen(trail[i].lat, trail[i].lon);
-      mapCtx.lineTo(p.x, p.y);
-    }
-    mapCtx.stroke();
-  }
-
-  // Drone icon — only once the vehicle actually has a position.
-  if (state.lat === 0 && state.lon === 0) {
+  if (!hasFix) {
+    drawScaleBar(w, h, mPerPx);
     document.getElementById('map-info').textContent = 'No GPS fix — planning only';
     return;
   }
+
+  // Vehicle
   const dp = toScreen(state.lat, state.lon);
   mapCtx.save();
   mapCtx.translate(dp.x, dp.y);
   mapCtx.rotate(state.heading * Math.PI / 180);
-
-  // Arrow shape
   mapCtx.fillStyle = state.armed ? '#ef4444' : '#3b82f6';
   mapCtx.beginPath();
   mapCtx.moveTo(0, -14);
@@ -1930,37 +2092,49 @@ function drawMap() {
   mapCtx.lineTo(-8, 10);
   mapCtx.closePath();
   mapCtx.fill();
-
-  // Outline
   mapCtx.strokeStyle = '#fff';
   mapCtx.lineWidth = 1.5;
   mapCtx.stroke();
   mapCtx.restore();
 
-  // Scale bar
-  const scaleBarM = mPerPx * 100;
-  let scaleLabel, scaleLen;
-  if (scaleBarM > 1000) {
-    scaleLabel = `${(scaleBarM/1000).toFixed(1)} km`;
-    scaleLen = 100;
-  } else {
-    const nice = [1,2,5,10,20,50,100,200,500,1000].find(v => v >= scaleBarM) || scaleBarM;
-    scaleLen = nice / mPerPx;
-    scaleLabel = `${Math.round(nice)} m`;
-  }
+  drawScaleBar(w, h, mPerPx);
+  document.getElementById('map-info').textContent =
+    `${state.lat.toFixed(6)}, ${state.lon.toFixed(6)} | ${state.alt_agl.toFixed(0)}m AGL | ${state.heading.toFixed(0)}°`;
+}
 
-  mapCtx.strokeStyle = '#94a3b8';
+function drawGrid(w, h) {
+  mapCtx.strokeStyle = '#1e293b';
+  mapCtx.lineWidth = 1;
+  for (let x = 0; x < w; x += 50) {
+    mapCtx.beginPath(); mapCtx.moveTo(x, 0); mapCtx.lineTo(x, h); mapCtx.stroke();
+  }
+  for (let y = 0; y < h; y += 50) {
+    mapCtx.beginPath(); mapCtx.moveTo(0, y); mapCtx.lineTo(w, y); mapCtx.stroke();
+  }
+}
+
+function drawScaleBar(w, h, mPerPx) {
+  const targetPx = 100;
+  const raw = mPerPx * targetPx;
+  const nice = [1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000]
+    .find(v => v >= raw) || raw;
+  const len = nice / mPerPx;
+  const label = nice >= 1000 ? `${(nice / 1000).toFixed(nice % 1000 ? 1 : 0)} km` : `${nice} m`;
+
+  mapCtx.strokeStyle = 'rgba(0,0,0,0.6)';
+  mapCtx.lineWidth = 4;
+  mapCtx.beginPath(); mapCtx.moveTo(20, h - 20); mapCtx.lineTo(20 + len, h - 20); mapCtx.stroke();
+  mapCtx.strokeStyle = '#e2e8f0';
   mapCtx.lineWidth = 2;
-  mapCtx.beginPath();
-  mapCtx.moveTo(20, h - 20);
-  mapCtx.lineTo(20 + scaleLen, h - 20);
-  mapCtx.stroke();
-  mapCtx.fillStyle = '#94a3b8';
+  mapCtx.beginPath(); mapCtx.moveTo(20, h - 20); mapCtx.lineTo(20 + len, h - 20); mapCtx.stroke();
+
   mapCtx.font = '11px -apple-system, sans-serif';
   mapCtx.textAlign = 'left';
-  mapCtx.fillText(scaleLabel, 20, h - 26);
-
-  document.getElementById('map-info').textContent = `${state.lat.toFixed(6)}, ${state.lon.toFixed(6)} | ${state.alt_agl.toFixed(0)}m AGL | ${state.heading.toFixed(0)}°`;
+  mapCtx.lineWidth = 3;
+  mapCtx.strokeStyle = 'rgba(0,0,0,0.7)';
+  mapCtx.strokeText(label, 20, h - 26);
+  mapCtx.fillStyle = '#e2e8f0';
+  mapCtx.fillText(label, 20, h - 26);
 }
 
 // --- Map waypoint editing ---
@@ -2011,6 +2185,7 @@ drawMap();
 })();
 
 updateDeck();
+setTileLayer(tileLayer);
 
 // Decide whether we're talking to a hub or a single broker, then wire up
 // accordingly. Everything else keys off that.
