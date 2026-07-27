@@ -1,0 +1,53 @@
+# mavguard against ArduPilot SITL (docker-compose.sitl.yml).
+#
+# The built-in sim is off here on purpose: SITL *is* the flight controller,
+# and running both would mean two vehicles claiming system_id 1.
+
+[mavguard]
+system_id = 1
+component_id = 191
+
+[fc]
+transport = "tcp"
+host = "sitl"
+port = 5760
+
+[clients]
+transports = ["tcp", "udp", "websocket"]
+
+[clients.tcp]
+bind = "0.0.0.0"
+port = 5760
+
+[clients.udp]
+bind = "0.0.0.0"
+port = 14550
+
+[clients.websocket]
+bind = "0.0.0.0"
+port = 5780
+
+[control]
+bind = "0.0.0.0"
+port = 5790
+
+[ownership]
+mode = "open"
+disconnect_timeout_s = 5.0
+request_timeout_s = 30.0
+
+[security]
+tier = "minimal"
+
+[protocol]
+# Everyone is a pilot in a sim rig — you're testing the vehicle, not the
+# access model. Flip this to "observer" to exercise role gating.
+default_role = "pilot"
+payload_bypass_ownership = true
+
+[notifications]
+statustext = true
+control_status_hz = 1.0
+
+[sim]
+enabled = false

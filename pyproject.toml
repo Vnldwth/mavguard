@@ -22,3 +22,8 @@ all = ["aiohttp>=3.9", "PyJWT>=2.8", "cryptography>=42"]
 
 [project.scripts]
 mavguard = "mavguard.cli:main"
+mavguard-sim = "mavguard.sim.fake_fc:main"
+
+[tool.hatch.build.targets.wheel]
+# The web UI ships inside the package — the broker serves it off disk.
+include = ["mavguard"]

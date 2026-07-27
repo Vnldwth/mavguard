@@ -105,6 +105,23 @@ html,body{height:100%;font-family:var(--font);background:var(--bg);color:var(--t
 .connect-row{display:flex;gap:6px}
 .connect-row input{flex:1}
 
+/* Settings / simulator */
+.settings{margin-bottom:12px}
+.sim-head{display:flex;align-items:center;gap:8px;margin-bottom:8px}
+.sim-pill{font-family:var(--mono);font-size:10px;padding:2px 6px;border-radius:3px;text-transform:uppercase;letter-spacing:0.5px}
+.sim-pill.on{background:var(--green-dim);color:var(--green)}
+.sim-pill.off{background:rgba(100,116,139,0.15);color:var(--text3)}
+.sim-meta{margin-left:auto;font-family:var(--mono);font-size:10px;color:var(--text3)}
+.field{display:flex;align-items:center;gap:8px;margin-bottom:6px;font-size:12px;color:var(--text2)}
+.field label{flex:0 0 62px;font-size:11px;color:var(--text3);text-transform:uppercase;letter-spacing:0.5px}
+.field select,.field input[type=number]{flex:1;font-family:var(--mono);font-size:12px;padding:5px 7px;background:var(--bg);border:1px solid var(--border);border-radius:4px;color:var(--text)}
+.field select:focus,.field input:focus{outline:none;border-color:var(--accent)}
+.field input[type=range]{flex:1;accent-color:var(--accent)}
+.field .readout{flex:0 0 46px;text-align:right;font-family:var(--mono);font-size:11px;color:var(--text2);font-variant-numeric:tabular-nums}
+.sim-row{display:flex;gap:6px}
+.sim-row .ctrl-btn{flex:1;padding:8px}
+.sim-note{font-size:10px;color:var(--text3);line-height:1.4;margin-top:8px}
+
 /* Responsive */
 @media(max-width:900px){
   .app{grid-template-columns:1fr;grid-template-rows:48px 300px 1fr auto}
@@ -194,6 +211,52 @@ html,body{height:100%;font-family:var(--font);background:var(--bg);color:var(--t
       <button class="ctrl-btn primary" id="btn-connect" onclick="toggleConnection()">Connect</button>
     </div>
 
+    <div class="settings" id="sim-panel" hidden>
+      <div class="panel-title" style="margin-top:8px">Simulator</div>
+      <div class="sim-head">
+        <span class="sim-pill off" id="sim-pill">stopped</span>
+        <span class="sim-meta" id="sim-meta">--</span>
+      </div>
+      <div class="sim-row" style="margin-bottom:8px">
+        <button class="ctrl-btn primary" id="btn-sim-toggle" onclick="toggleSim()">Start Sim</button>
+        <button class="ctrl-btn" id="btn-sim-arm" onclick="toggleSimArm()">Arm</button>
+      </div>
+      <div class="field">
+        <label for="sim-pattern">Pattern</label>
+        <select id="sim-pattern" onchange="pushSimConfig()">
+          <option value="hover">Hover</option>
+          <option value="circle">Circle</option>
+          <option value="survey">Survey</option>
+          <option value="figure8">Figure 8</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="sim-speed">Speed</label>
+        <input type="range" id="sim-speed" min="1" max="25" step="0.5" value="5"
+               oninput="document.getElementById('sim-speed-out').textContent=this.value+' m/s'"
+               onchange="pushSimConfig()">
+        <span class="readout" id="sim-speed-out">5 m/s</span>
+      </div>
+      <div class="field">
+        <label for="sim-radius">Size</label>
+        <input type="range" id="sim-radius" min="20" max="500" step="10" value="100"
+               oninput="document.getElementById('sim-radius-out').textContent=this.value+' m'"
+               onchange="pushSimConfig()">
+        <span class="readout" id="sim-radius-out">100 m</span>
+      </div>
+      <div class="field">
+        <label for="sim-batt">Battery</label>
+        <input type="range" id="sim-batt" min="0" max="100" step="1" value="100"
+               oninput="document.getElementById('sim-batt-out').textContent=this.value+'%'"
+               onchange="pushSimConfig()">
+        <span class="readout" id="sim-batt-out">100%</span>
+      </div>
+      <div class="sim-note" id="sim-note">
+        Scripted telemetry, not flight dynamics. Run ArduPilot SITL to exercise
+        missions, params, and failsafes.
+      </div>
+    </div>
+
     <div class="panel-title" style="margin-top:8px">Ownership</div>
     <div class="ownership-state">
       <div class="ownership-status unowned" id="own-status">UNOWNED</div>
@@ -228,7 +291,7 @@ const COPTER_MODES = {
   25:'SYSTEMID',26:'AUTOROTATE',27:'AUTO_RTL'
 };
 
-let wsMav = null, wsCtrl = null;
+let wsMav = null, wsCtrl = null, simPoll = null;
 let connected = false;
 let myClientId = null;
 let ownershipState = {status:'unowned', owner:null};
@@ -272,11 +335,17 @@ function connect(host, port) {
     myClientId = `webui-${name.toLowerCase().replace(/\s+/g,'-')}-${Date.now()%10000}`;
     wsCtrl.send(JSON.stringify({op:'identify', client_id: myClientId, name}));
     wsCtrl.send(JSON.stringify({op:'status'}));
+    wsCtrl.send(JSON.stringify({op:'sim_status'}));
+    // Client count and battery drift continuously; a slow poll keeps the
+    // panel honest without chattering.
+    simPoll = setInterval(() => sendCtrl('sim_status'), 5000);
     logEvent('Control connected');
   };
   wsCtrl.onclose = () => {
     setDot('ctrl', false);
     connected = false;
+    if (simPoll) { clearInterval(simPoll); simPoll = null; }
+    document.getElementById('sim-panel').hidden = true;
     document.getElementById('btn-connect').textContent = 'Connect';
     document.getElementById('btn-connect').classList.add('primary');
     document.getElementById('btn-connect').classList.remove('danger');
@@ -318,6 +387,17 @@ function handleControlMsg(msg) {
   const op = msg.op;
   if (op === 'ack') {
     const ref = msg.ref || '?';
+    if (ref.startsWith('sim_')) {
+      if (msg.result === 'ok') {
+        if (ref === 'sim_start') logEvent('Simulator started', 'claim');
+        else if (ref === 'sim_stop') logEvent('Simulator stopped', 'release');
+        updateSimUI({available: true, controllable: true, ...msg});
+      } else {
+        logEvent(`Sim: ${msg.reason || msg.result}`, 'denied');
+        sendCtrl('sim_status');
+      }
+      return;
+    }
     if (ref === 'identify') {
       logEvent(`Identified as ${msg.client_id} (${msg.role})`);
     } else if (ref === 'claim' && msg.result === 'ok') {
@@ -349,7 +429,77 @@ function handleControlMsg(msg) {
     ownershipState = {status: msg.status, owner: msg.owner};
     updateOwnershipUI(msg);
     updateClientList(msg.clients || {});
+  } else if (op === 'sim_status') {
+    updateSimUI(msg);
   }
+}
+
+// --- Simulator ---
+
+let simState = {available:false, running:false, armed:false, controllable:false};
+
+function updateSimUI(msg) {
+  simState = msg;
+  const panel = document.getElementById('sim-panel');
+  panel.hidden = !msg.available;
+  if (!msg.available) return;
+
+  const pill = document.getElementById('sim-pill');
+  pill.className = 'sim-pill ' + (msg.running ? 'on' : 'off');
+  pill.textContent = msg.running ? 'running' : 'stopped';
+
+  document.getElementById('sim-meta').textContent = msg.running
+    ? `:${msg.port} · ${msg.clients} client${msg.clients === 1 ? '' : 's'}`
+    : `:${msg.port}`;
+
+  const toggle = document.getElementById('btn-sim-toggle');
+  toggle.textContent = msg.running ? 'Stop Sim' : 'Start Sim';
+  toggle.classList.toggle('primary', !msg.running);
+  toggle.classList.toggle('danger', msg.running);
+
+  const armBtn = document.getElementById('btn-sim-arm');
+  armBtn.textContent = msg.armed ? 'Disarm' : 'Arm';
+  armBtn.classList.toggle('danger', !msg.armed);
+  armBtn.disabled = !msg.running;
+
+  // Don't fight the user mid-drag — only sync a control they aren't touching.
+  syncIfIdle('sim-pattern', msg.pattern);
+  syncIfIdle('sim-speed', msg.speed, 'sim-speed-out', v => `${v} m/s`);
+  syncIfIdle('sim-radius', msg.radius, 'sim-radius-out', v => `${v} m`);
+  syncIfIdle('sim-batt', msg.battery, 'sim-batt-out', v => `${Math.round(v)}%`);
+
+  const controllable = msg.controllable !== false;
+  ['btn-sim-toggle','sim-pattern','sim-speed','sim-radius','sim-batt'].forEach(id => {
+    document.getElementById(id).disabled = !controllable;
+  });
+  if (!controllable) armBtn.disabled = true;
+  document.getElementById('sim-note').textContent = controllable
+    ? 'Scripted telemetry, not flight dynamics. Run ArduPilot SITL to exercise missions, params, and failsafes.'
+    : 'Simulator control is disabled on this broker (sim.allow_remote_control = false).';
+}
+
+function syncIfIdle(id, value, outId, fmt) {
+  const el = document.getElementById(id);
+  if (value === undefined || value === null || el === document.activeElement) return;
+  el.value = value;
+  if (outId) document.getElementById(outId).textContent = fmt(value);
+}
+
+function toggleSim() {
+  sendCtrl(simState.running ? 'sim_stop' : 'sim_start');
+}
+
+function toggleSimArm() {
+  sendCtrl('sim_config', {armed: !simState.armed});
+}
+
+function pushSimConfig() {
+  sendCtrl('sim_config', {
+    pattern: document.getElementById('sim-pattern').value,
+    speed: parseFloat(document.getElementById('sim-speed').value),
+    radius: parseFloat(document.getElementById('sim-radius').value),
+    battery: parseFloat(document.getElementById('sim-batt').value),
+  });
 }
 
 function updateOwnershipUI(msg) {

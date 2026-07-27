@@ -38,6 +38,7 @@ from mavguard.protocol import ControlServer
 from mavguard.security.base import SecurityPlugin
 from mavguard.security.minimal import MinimalSecurity
 from mavguard.security.token import TokenSecurity
+from mavguard.sim import PATTERNS, SimulatedFC
 
 try:
     from mavguard.security.oidc import OidcSecurity
@@ -117,6 +118,20 @@ class Broker:
         self._commands_forwarded = 0
         self._commands_denied = 0
 
+        self._sim: SimulatedFC | None = None
+        if config.sim.enabled:
+            self._sim = SimulatedFC(
+                port=config.sim.port,
+                bind=config.sim.bind,
+                lat=config.sim.lat,
+                lon=config.sim.lon,
+                alt=config.sim.alt,
+                pattern=config.sim.pattern,
+                speed=config.sim.speed,
+                radius=config.sim.radius,
+                sys_id=config.system_id,
+            )
+
     def _build_security(self, config: MavguardConfig) -> SecurityPlugin:
         if config.security.tier == "oidc":
             if not HAS_OIDC:
@@ -162,6 +177,11 @@ class Broker:
         return self._default_role
 
     async def start(self) -> None:
+        # The sim must be listening before the FC transport dials it, or the
+        # transport burns its first retry interval on a refused connection.
+        if self._sim and self._config.sim.auto_start:
+            await self._sim.start()
+
         self._fc = self._build_fc_transport()
         self._client_transports = self._build_client_transports()
 
@@ -191,6 +211,8 @@ class Broker:
         )
 
     async def stop(self) -> None:
+        if self._sim:
+            await self._sim.stop()
         await self._tak.stop()
         if self._fc:
             await self._fc.stop()
@@ -439,8 +461,88 @@ class Broker:
             return self._handle_status()
         elif op == "set_role":
             return self._handle_set_role(msg, ctrl_id)
+        elif op == "sim_status":
+            return self._handle_sim_status()
+        elif op in ("sim_start", "sim_stop", "sim_config"):
+            return await self._handle_sim_control(op, msg, ctrl_id)
         else:
             return {"error": f"unknown op: {op}"}
+
+    # ── Simulator control ────────────────────────────────────────────
+
+    def _handle_sim_status(self) -> dict:
+        if not self._sim:
+            return {"op": "sim_status", "available": False}
+        return {
+            "op": "sim_status",
+            "available": True,
+            "controllable": self._config.sim.allow_remote_control,
+            **self._sim.status(),
+        }
+
+    async def _handle_sim_control(self, op: str, msg: dict, ctrl_id: str) -> dict:
+        """Start/stop/retune the built-in simulator.
+
+        Gated on the pilot role — the sim is the vehicle as far as every other
+        client is concerned, so moving it is a piloting action, not a view
+        preference.
+        """
+        ref = op
+        if not self._sim:
+            return {"op": "ack", "ref": ref, "result": "error",
+                    "reason": "simulator not enabled"}
+        if not self._config.sim.allow_remote_control:
+            return {"op": "ack", "ref": ref, "result": "denied",
+                    "reason": "remote sim control disabled"}
+
+        client_id = self._ctrl_to_client.get(ctrl_id)
+        client = self._clients.get(client_id) if client_id else None
+        if client and client.role != Role.PILOT:
+            return {"op": "ack", "ref": ref, "result": "denied",
+                    "reason": "only pilots can control the simulator"}
+
+        who = (client.display_name if client else None) or client_id or ctrl_id
+
+        try:
+            if op == "sim_start":
+                await self._sim.start()
+                log.info("Simulator started by %s", who)
+                self._inject_statustext("MAVGUARD: simulator started")
+            elif op == "sim_stop":
+                await self._sim.stop()
+                log.info("Simulator stopped by %s", who)
+                self._inject_statustext("MAVGUARD: simulator stopped")
+            else:
+                self._apply_sim_config(msg)
+                log.info("Simulator reconfigured by %s", who)
+        except ValueError as e:
+            return {"op": "ack", "ref": ref, "result": "error", "reason": str(e)}
+
+        status = self._handle_sim_status()
+        if self._ws_transport:
+            asyncio.create_task(self._ws_transport.broadcast_control(status))
+        if self._control:
+            asyncio.create_task(self._control.broadcast(status))
+
+        return {"op": "ack", "ref": ref, "result": "ok", **self._sim.status()}
+
+    def _apply_sim_config(self, msg: dict) -> None:
+        assert self._sim is not None
+        if "pattern" in msg:
+            pattern = msg["pattern"]
+            if pattern not in PATTERNS:
+                raise ValueError(f"unknown pattern: {pattern}")
+            self._sim.set_pattern(pattern)
+        if "speed" in msg:
+            self._sim.set_speed(float(msg["speed"]))
+        if "radius" in msg:
+            self._sim.set_radius(float(msg["radius"]))
+        if "armed" in msg:
+            self._sim.set_armed(bool(msg["armed"]))
+        if "battery" in msg:
+            self._sim.set_battery(float(msg["battery"]))
+        if "lat" in msg and "lon" in msg:
+            self._sim.set_home(float(msg["lat"]), float(msg["lon"]))
 
     async def _handle_identify(self, msg: dict, ctrl_id: str) -> dict:
         client_id = msg.get("client_id")

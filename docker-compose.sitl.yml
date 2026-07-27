@@ -1,0 +1,72 @@
+# Full ArduPilot SITL — the high-fidelity half of mavguard's simulation story.
+#
+# The built-in sim (mavguard/sim/) is scripted telemetry: fast, always-on,
+# perfect for exercising the ownership model and the web UI. It cannot tell
+# you whether mavguard corrupts a mission upload or drops a PARAM_VALUE,
+# because it doesn't implement those protocols.
+#
+# SITL does. Run this before you fly anything real:
+#   - MISSION_COUNT / MISSION_ITEM_INT / MISSION_ACK handshake
+#   - PARAM_SET / PARAM_VALUE round-trips (and the full param download)
+#   - Prearm checks, EKF convergence, failsafes, RTL, geofence
+#   - MAVLink v2 signing
+#
+#   docker compose -f docker-compose.sitl.yml up -d
+#   docker compose -f docker-compose.sitl.yml --profile broker up -d
+#
+# SITL serves MAVLink on TCP 5760 (in-container). Point mavguard's FC
+# transport at sitl:5760 and it behaves exactly as it does against a real
+# autopilot over a serial link.
+
+services:
+  sitl:
+    image: radarku/ardupilot-sitl:latest
+    container_name: mavguard-sitl
+    restart: unless-stopped
+    # --out pushes a second stream to the host in case you want to attach
+    # MAVProxy or QGC directly, bypassing mavguard, to compare behaviour.
+    command: >
+      /ardupilot/Tools/autotest/sim_vehicle.py
+      --vehicle ArduCopter
+      --frame quad
+      --custom-location=33.9425,-118.4081,20,0
+      --no-rebuild
+      --no-mavproxy
+      --speedup 1
+      -I0
+    ports:
+      - "5760:5760"   # primary MAVLink TCP — this is what mavguard dials
+      - "5762:5762"   # secondary, for a direct GCS attach
+    networks: [simnet]
+    healthcheck:
+      test: ["CMD-SHELL", "timeout 2 bash -c '</dev/tcp/127.0.0.1/5760' || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 60s
+
+  # Optional: run mavguard in the same network, pre-pointed at SITL.
+  # Enable with --profile broker.
+  mavguard:
+    profiles: [broker]
+    build: .
+    container_name: mavguard-sitl-broker
+    restart: unless-stopped
+    depends_on:
+      sitl:
+        condition: service_healthy
+    environment:
+      MAVGUARD_FC_TRANSPORT: tcp
+      MAVGUARD_FC_HOST: sitl
+      MAVGUARD_FC_PORT: "5760"
+    volumes:
+      - ./mavguard.sitl.toml:/etc/mavguard/mavguard.toml:ro
+    ports:
+      - "5780:5780"   # WebSocket + web UI
+      - "5790:5790"   # JSON control channel
+      - "14550:14550/udp"
+    networks: [simnet]
+
+networks:
+  simnet:
+    driver: bridge

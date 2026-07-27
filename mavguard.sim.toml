@@ -1,0 +1,71 @@
+# mavguard with the built-in simulator — no vehicle, no SITL, no hardware.
+#
+# The broker hosts a fake flight controller in-process and dials it over
+# loopback, so a fresh container has telemetry the moment it boots. Start,
+# stop, and retune it from the web UI's Simulator panel.
+#
+#   mavguard --config mavguard.sim.toml
+#   open http://localhost:5780/
+
+[mavguard]
+system_id = 1
+component_id = 191
+
+[fc]
+transport = "tcp"
+host = "127.0.0.1"
+port = 5762
+
+[clients]
+transports = ["tcp", "udp", "websocket"]
+
+[clients.tcp]
+bind = "0.0.0.0"
+port = 5760
+
+[clients.udp]
+bind = "0.0.0.0"
+port = 14550
+
+[clients.websocket]
+bind = "0.0.0.0"
+port = 5780
+
+[control]
+bind = "0.0.0.0"
+port = 5790
+
+[ownership]
+mode = "open"
+disconnect_timeout_s = 5.0
+request_timeout_s = 30.0
+
+[security]
+tier = "minimal"
+
+[protocol]
+# Pilot by default so the Simulator panel is usable straight away. Under
+# OIDC this is overridden per-user by Authentik group membership.
+default_role = "pilot"
+payload_bypass_ownership = true
+
+[notifications]
+statustext = true
+control_status_hz = 1.0
+
+[sim]
+enabled = true
+auto_start = true
+# Only pilots can drive it, and only when this is true. Turn it off for a
+# shared demo you don't want visitors reconfiguring.
+allow_remote_control = true
+# Loopback only: the sim is an implementation detail of this broker, not a
+# service other hosts should dial directly.
+bind = "127.0.0.1"
+port = 5762
+lat = 33.9425
+lon = -118.4081
+alt = 50.0
+pattern = "circle"   # hover | circle | survey | figure8
+speed = 5.0
+radius = 100.0
