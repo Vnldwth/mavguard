@@ -20,21 +20,36 @@ class TcpFcTransport(FcTransport):
         self._read_task: asyncio.Task | None = None
 
     async def start(self, on_data: Callable[[bytes], None]) -> None:
-        self._reader, self._writer = await asyncio.open_connection(self._host, self._port)
-        log.info("FC TCP connected: %s:%d", self._host, self._port)
-        self._read_task = asyncio.create_task(self._read_loop(on_data))
+        self._on_data = on_data
+        self._read_task = asyncio.create_task(self._connect_loop())
 
-    async def _read_loop(self, on_data: Callable[[bytes], None]) -> None:
+    async def _connect_loop(self) -> None:
+        while True:
+            try:
+                self._reader, self._writer = await asyncio.open_connection(self._host, self._port)
+                log.info("FC TCP connected: %s:%d", self._host, self._port)
+                await self._read_loop()
+            except asyncio.CancelledError:
+                return
+            except OSError as e:
+                log.warning("FC TCP connection failed (%s:%d): %s — retrying in 5s", self._host, self._port, e)
+                try:
+                    await asyncio.sleep(5)
+                except asyncio.CancelledError:
+                    return
+
+    async def _read_loop(self) -> None:
         assert self._reader is not None
         try:
             while True:
                 data = await self._reader.read(4096)
                 if not data:
-                    log.warning("FC TCP EOF")
+                    log.warning("FC TCP EOF — reconnecting")
                     break
-                on_data(data)
+                if self._on_data:
+                    self._on_data(data)
         except asyncio.CancelledError:
-            pass
+            raise
         except Exception:
             log.exception("FC TCP read error")
 
