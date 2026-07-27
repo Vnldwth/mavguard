@@ -1,0 +1,22 @@
+# Hub config for the containerised deployment (docker-compose.yml).
+# State lives on the hub-state volume so the roster and logs survive
+# redeploys and reboots.
+
+[hub]
+bind = "0.0.0.0"
+port = 5800
+registry_file = "/var/lib/mavguard-hub/devices.json"
+status_interval_s = 2.0
+prune_interval_s = 3600.0
+
+# The hub has no authentication of its own — it sits behind the Pangolin /
+# Authentik gate. Anyone who clears that gate can add devices and command
+# aircraft. Set false for a shared read-only view.
+allow_device_edit = true
+
+[log]
+enabled = true
+directory = "/var/lib/mavguard-hub/logs"
+snapshot_interval_s = 10.0
+retention_days = 30
+max_read_lines = 5000

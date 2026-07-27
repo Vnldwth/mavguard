@@ -1,0 +1,74 @@
+# Broker config for the containerised deployment (docker-compose.yml).
+#
+# This instance exists to demo and develop against, so it runs the built-in
+# simulator as its flight controller. A real aircraft would set [fc] to the
+# serial port and turn [sim] off.
+
+[mavguard]
+system_id = 1
+component_id = 191
+
+[fc]
+transport = "tcp"
+host = "127.0.0.1"      # the sim, inside this container
+port = 5762
+
+[clients]
+transports = ["tcp", "udp", "websocket"]
+
+[clients.tcp]
+bind = "0.0.0.0"
+port = 5760
+
+[clients.udp]
+bind = "0.0.0.0"
+port = 14550
+
+[clients.websocket]
+bind = "0.0.0.0"
+port = 5780
+
+[control]
+bind = "0.0.0.0"
+port = 5790
+
+[ownership]
+mode = "open"
+disconnect_timeout_s = 5.0
+request_timeout_s = 30.0
+
+# ⚠️ minimal + default_role = "pilot" means everyone past the Pangolin gate is
+# a pilot, and the Authentik group -> role mapping is inert. Acceptable only
+# because this drives a simulator. Switch to tier = "oidc" and default_role =
+# "observer" before this ever fronts a real airframe.
+[security]
+tier = "minimal"
+
+[security.oidc]
+issuer = "https://auth.example.com/application/o/mavguard/"
+audience = "mavguard"
+pilot_groups = ["mavguard-pilots"]
+payload_op_groups = ["mavguard-payload-ops"]
+jwks_cache_ttl = 3600
+
+[protocol]
+default_role = "pilot"
+payload_bypass_ownership = true
+
+[notifications]
+statustext = true
+statustext_severity = 4
+control_status_hz = 1.0
+
+[sim]
+enabled = true
+auto_start = true
+allow_remote_control = true
+bind = "127.0.0.1"
+port = 5762
+lat = 33.9425
+lon = -118.4081
+alt = 50.0
+pattern = "circle"
+speed = 5.0
+radius = 100.0

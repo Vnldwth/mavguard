@@ -1,7 +1,8 @@
 [Unit]
 Description=Mavguard MAVLink Authority Broker
-After=network.target
-Wants=network.target
+Documentation=file:/opt/mavguard/README.md
+After=network-online.target
+Wants=network-online.target
 
 [Service]
 Type=simple
@@ -14,12 +15,28 @@ StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=mavguard
 
-# Security hardening
+# Serial access to the flight controller comes from group membership, not from
+# naming device paths. Listing a specific tty in ReadWritePaths makes the unit
+# fail outright when that device doesn't exist — which is every TCP/SITL setup,
+# and any board whose FC enumerates as ttyACM0 instead of ttyAMA0.
+SupplementaryGroups=dialout
+DeviceAllow=char-ttyS rw
+DeviceAllow=char-tty rw
+
+# Security hardening. PrivateDevices is deliberately NOT set: it would hide the
+# serial port this service exists to read.
 NoNewPrivileges=yes
+PrivateTmp=yes
 ProtectSystem=strict
 ProtectHome=yes
-ReadWritePaths=/dev/ttyAMA0 /dev/ttyUSB0
-PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+LockPersonality=yes
+StateDirectory=mavguard
+ReadWritePaths=/var/lib/mavguard
 
 [Install]
 WantedBy=multi-user.target

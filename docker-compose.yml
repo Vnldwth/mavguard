@@ -1,0 +1,61 @@
+# Mavguard broker + hub, as deployed on the monitor VM.
+#
+#   docker compose up -d --build
+#
+# The hub is the front door (mavguard.example.com -> :5800). The broker is
+# registered as one of its devices, and drives the built-in simulator so the
+# instance has something to show without an aircraft.
+#
+# Note the hub reaches the broker by service name over the compose network,
+# not 127.0.0.1 — inside a container, loopback is the container's own.
+
+services:
+  broker:
+    build: .
+    image: mavguard:latest
+    container_name: mavguard-broker
+    restart: unless-stopped
+    command: ["mavguard", "--config", "/etc/mavguard/mavguard.toml"]
+    volumes:
+      - ./deploy/mavguard.toml:/etc/mavguard/mavguard.toml:ro
+    ports:
+      - "5760:5760"     # TCP clients (QGC, Mission Planner, and the hub)
+      - "5780:5780"     # WebSocket + web UI in direct mode
+      - "5790:5790"     # JSON control channel
+      - "14550:14550/udp"
+    networks: [mavnet]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:5780/api/mode"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  hub:
+    build: .
+    image: mavguard:latest
+    container_name: mavguard-hub
+    restart: unless-stopped
+    depends_on:
+      broker:
+        condition: service_healthy
+    command: ["mavguard-hub", "--config", "/etc/mavguard/hub.toml"]
+    volumes:
+      - ./deploy/hub.toml:/etc/mavguard/hub.toml:ro
+      - hub-state:/var/lib/mavguard-hub    # device roster + flight logs
+    ports:
+      - "5800:5800"
+    networks: [mavnet]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:5800/api/mode"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  hub-state:
+
+networks:
+  mavnet:
+    driver: bridge

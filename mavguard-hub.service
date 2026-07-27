@@ -1,0 +1,36 @@
+[Unit]
+Description=Mavguard Connection Hub
+Documentation=file:/opt/mavguard/docs/CONNECTIONS.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=mavguard
+Group=mavguard
+ExecStart=/usr/local/bin/mavguard-hub --config /etc/mavguard/hub.toml
+Restart=always
+RestartSec=3
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=mavguard-hub
+
+# Security hardening. The hub speaks TCP to devices and HTTP to browsers; it
+# needs no devices, no privileges, and exactly one writable path.
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+StateDirectory=mavguard-hub
+ReadWritePaths=/var/lib/mavguard-hub
+
+[Install]
+WantedBy=multi-user.target
