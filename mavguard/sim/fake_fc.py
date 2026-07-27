@@ -56,10 +56,55 @@ CRC_EXTRA = {
     74: 20,   # VFR_HUD
     77: 143,  # COMMAND_ACK
     253: 83,  # STATUSTEXT
+    20: 214,  # PARAM_REQUEST_READ
+    21: 159,  # PARAM_REQUEST_LIST
+    22: 220,  # PARAM_VALUE
+    23: 168,  # PARAM_SET
+    43: 132,  # MISSION_REQUEST_LIST
+    44: 221,  # MISSION_COUNT
+    45: 232,  # MISSION_CLEAR_ALL
+    47: 153,  # MISSION_ACK
+    51: 196,  # MISSION_REQUEST_INT
+    73: 38,   # MISSION_ITEM_INT
+}
+
+# A small but representative parameter set. Enough that a GCS's search, type
+# handling, and set/read-back round-trip are all exercised.
+DEFAULT_PARAMS: dict[str, float] = {
+    "SYSID_THISMAV": 1.0,
+    "FRAME_CLASS": 1.0,
+    "FRAME_TYPE": 1.0,
+    "ARMING_CHECK": 1.0,
+    "BATT_LOW_VOLT": 14.0,
+    "BATT_CAPACITY": 5200.0,
+    "FS_THR_ENABLE": 1.0,
+    "FS_BATT_ENABLE": 2.0,
+    "RTL_ALT": 1500.0,
+    "RTL_SPEED": 0.0,
+    "WPNAV_SPEED": 500.0,
+    "WPNAV_RADIUS": 200.0,
+    "WPNAV_ACCEL": 250.0,
+    "ANGLE_MAX": 3000.0,
+    "PILOT_SPEED_UP": 250.0,
+    "LAND_SPEED": 50.0,
+    "GPS_TYPE": 1.0,
+    "COMPASS_USE": 1.0,
+    "EK3_ENABLE": 1.0,
+    "LOG_BITMASK": 176126.0,
 }
 
 MSG_COMMAND_LONG = 76
 MSG_SET_MODE = 11
+MSG_PARAM_REQUEST_LIST = 21
+MSG_PARAM_REQUEST_READ = 20
+MSG_PARAM_SET = 23
+MSG_PARAM_VALUE = 22
+MSG_MISSION_REQUEST_LIST = 43
+MSG_MISSION_COUNT = 44
+MSG_MISSION_CLEAR_ALL = 45
+MSG_MISSION_ACK = 47
+MSG_MISSION_REQUEST_INT = 51
+MSG_MISSION_ITEM_INT = 73
 
 CMD_NAV_TAKEOFF = 22
 CMD_NAV_LAND = 21
@@ -284,6 +329,12 @@ class SimulatedFC:
         self._running = False
         self._counter = 0
 
+        self._params: dict[str, float] = dict(DEFAULT_PARAMS)
+        self._mission: list[dict] = []
+        # Mission upload is a handshake, not a dump: the vehicle asks for each
+        # item in turn. Track the in-progress upload per client.
+        self._upload: dict[str, dict] = {}
+
     # ── lifecycle ────────────────────────────────────────────────
 
     @property
@@ -366,6 +417,8 @@ class SimulatedFC:
             "alt": round(s.alt_agl, 1),
             "battery": round(s.battery_pct, 1),
             "patterns": list(PATTERNS),
+            "mission_items": len(self._mission),
+            "params": len(self._params),
         }
 
     # ── connections ──────────────────────────────────────────────
@@ -387,6 +440,7 @@ class SimulatedFC:
             pass
         finally:
             self._clients.pop(cid, None)
+            self._upload.pop(cid, None)
             writer.close()
             log.info("Sim client disconnected: %s", cid)
 
@@ -457,6 +511,58 @@ class SimulatedFC:
             else:
                 self._ack(cmd, 0, cid)
 
+        elif msg_id == MSG_PARAM_REQUEST_LIST:
+            self._send_param_list(cid)
+
+        elif msg_id == MSG_PARAM_REQUEST_READ and len(payload) >= 20:
+            # Wire layout is size-sorted: param_index (int16), target_system,
+            # target_component, then the 16-byte name.
+            name = payload[4:20].split(b"\x00")[0].decode("ascii", "replace")
+            if name in self._params:
+                idx = list(self._params).index(name)
+                self._unicast(cid, self._param_value(name, self._params[name],
+                                                     idx, len(self._params)))
+
+        elif msg_id == MSG_PARAM_SET and len(payload) >= 23:
+            value = struct.unpack_from("<f", payload, 0)[0]
+            name = payload[6:22].split(b"\x00")[0].decode("ascii", "replace")
+            if name in self._params:
+                self._params[name] = value
+                idx = list(self._params).index(name)
+                log.info("Sim PARAM_SET %s = %s", name, value)
+                # Echoing the stored value is what lets a GCS confirm the write
+                # actually took, rather than assuming.
+                self._broadcast(self._param_value(name, value, idx,
+                                                  len(self._params)))
+            else:
+                log.info("Sim PARAM_SET rejected: unknown %r", name)
+
+        elif msg_id == MSG_MISSION_REQUEST_LIST:
+            self._unicast(cid, self._mission_count(len(self._mission)))
+
+        elif msg_id == MSG_MISSION_COUNT and len(payload) >= 4:
+            count = struct.unpack_from("<H", payload, 0)[0]
+            if count == 0:
+                self._mission = []
+                self._unicast(cid, self._mission_ack(0))
+                log.info("Sim mission cleared by %s", cid)
+            else:
+                self._upload[cid] = {"count": count, "items": [], "next": 0}
+                self._unicast(cid, self._mission_request_int(0))
+
+        elif msg_id == MSG_MISSION_REQUEST_INT and len(payload) >= 2:
+            seq = struct.unpack_from("<H", payload, 0)[0]
+            if 0 <= seq < len(self._mission):
+                self._unicast(cid, self._mission_item_int(seq))
+
+        elif msg_id == MSG_MISSION_ITEM_INT and len(payload) >= 37:
+            self._on_mission_item(payload, cid)
+
+        elif msg_id == MSG_MISSION_CLEAR_ALL:
+            self._mission = []
+            self._unicast(cid, self._mission_ack(0))
+            log.info("Sim mission cleared by %s", cid)
+
         elif msg_id == MSG_SET_MODE and len(payload) >= 6:
             mode = struct.unpack_from("<I", payload, 0)[0]
             if mode in MODE_NAMES:
@@ -480,6 +586,91 @@ class SimulatedFC:
         payload = struct.pack("<B50s", severity, text.encode()[:50])
         self._broadcast(build_v2_frame(253, payload, self.sys_id, 1,
                                        self._next_seq()))
+
+    def _unicast(self, cid: str, frame: bytes) -> None:
+        w = self._clients.get(cid)
+        if w and not w.is_closing():
+            try:
+                w.write(frame)
+            except (ConnectionResetError, BrokenPipeError):
+                pass
+
+    # ── parameter protocol ───────────────────────────────────────
+
+    def _param_value(self, name: str, value: float, index: int,
+                     count: int) -> bytes:
+        payload = struct.pack("<fHH16sB", value, count, index,
+                              name.encode("ascii")[:16], 9)  # 9 = REAL32
+        return build_v2_frame(MSG_PARAM_VALUE, payload, self.sys_id, 1,
+                              self._next_seq())
+
+    def _send_param_list(self, cid: str) -> None:
+        total = len(self._params)
+        for i, (name, value) in enumerate(self._params.items()):
+            self._unicast(cid, self._param_value(name, value, i, total))
+        log.info("Sim sent %d params to %s", total, cid)
+
+    # ── mission protocol ─────────────────────────────────────────
+
+    def _mission_count(self, count: int) -> bytes:
+        payload = struct.pack("<HBBB", count, 255, 190, 0)  # MAV_MISSION_TYPE_MISSION
+        return build_v2_frame(MSG_MISSION_COUNT, payload, self.sys_id, 1,
+                              self._next_seq())
+
+    def _mission_request_int(self, seq: int) -> bytes:
+        payload = struct.pack("<HBBB", seq, 255, 190, 0)
+        return build_v2_frame(MSG_MISSION_REQUEST_INT, payload, self.sys_id, 1,
+                              self._next_seq())
+
+    def _mission_ack(self, result: int) -> bytes:
+        payload = struct.pack("<BBBB", 255, 190, result, 0)
+        return build_v2_frame(MSG_MISSION_ACK, payload, self.sys_id, 1,
+                              self._next_seq())
+
+    def _mission_item_int(self, seq: int) -> bytes:
+        it = self._mission[seq]
+        payload = struct.pack(
+            "<ffffiifHHBBBBB",
+            it["p1"], it["p2"], it["p3"], it["p4"],
+            it["x"], it["y"], it["z"],
+            seq, it["command"], 255, 190,
+            it.get("frame", 3), it.get("current", 0), it.get("autocontinue", 1))
+        return build_v2_frame(MSG_MISSION_ITEM_INT, payload, self.sys_id, 1,
+                              self._next_seq())
+
+    def _on_mission_item(self, payload: bytes, cid: str) -> None:
+        """One item of an upload. The vehicle drives the handshake: it asks for
+        seq N, stores what comes back, then asks for N+1 until it has them
+        all. Out-of-order items are re-requested rather than accepted, which
+        is what keeps a dropped frame from silently corrupting a mission."""
+        up = self._upload.get(cid)
+        if not up:
+            self._unicast(cid, self._mission_ack(13))  # MAV_MISSION_ERROR
+            return
+
+        (p1, p2, p3, p4, x, y, z, seq, command,
+         _ts, _tc, frame, current, autocont) = struct.unpack_from(
+            "<ffffiifHHBBBBB", payload, 0)
+
+        if seq != up["next"]:
+            self._unicast(cid, self._mission_request_int(up["next"]))
+            return
+
+        up["items"].append({"p1": p1, "p2": p2, "p3": p3, "p4": p4,
+                            "x": x, "y": y, "z": z, "command": command,
+                            "frame": frame, "current": current,
+                            "autocontinue": autocont})
+        up["next"] += 1
+
+        if up["next"] < up["count"]:
+            self._unicast(cid, self._mission_request_int(up["next"]))
+        else:
+            self._mission = up["items"]
+            self._upload.pop(cid, None)
+            self._unicast(cid, self._mission_ack(0))  # MAV_MISSION_ACCEPTED
+            log.info("Sim accepted a %d-item mission from %s",
+                     len(self._mission), cid)
+            self._statustext(f"Mission accepted: {len(self._mission)} items")
 
     def _broadcast(self, frame: bytes) -> None:
         dead = []
