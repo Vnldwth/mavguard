@@ -232,3 +232,62 @@ class DeviceSession:
             "subscribers": self.subscriber_count,
             "vehicle": self.decoder.state.summary(),
         }
+
+
+class AgentSession(DeviceSession):
+    """A session whose link was dialled *to* the hub, not by it.
+
+    A mavguard-router next to the vehicle — on the laptop holding the radio,
+    or a Pi wired to the flight controller — connects outbound and hands the
+    hub a live MAVLink stream. Everything downstream is identical: the same
+    subscribers, telemetry decoding, and flight log. What changes is that the
+    hub never dials, and when the agent goes away the session ends rather
+    than retrying an address that was never reachable in the first place.
+    """
+
+    def __init__(self, device: Device, device_log: DeviceLog,
+                 send: Callable[[bytes], Awaitable[bool]],
+                 on_change: Callable[[str], Awaitable[None]] | None = None):
+        super().__init__(device, device_log, on_change)
+        self._send_upstream = send
+
+    async def start(self) -> None:
+        """Attach an already-connected agent."""
+        if self._running:
+            return
+        self._running = True
+        self.connected_since = time.time()
+        self.last_error = ""
+        self._set_state(LinkState.CONNECTED)
+        self._log.write_event("link_up", {"endpoint": self.device.endpoint(),
+                                          "attach": "agent"})
+        log.info("Agent session %s attached (%s)", self.device.id,
+                 self.device.endpoint())
+
+    async def stop(self) -> None:
+        if not self._running:
+            return
+        self._running = False
+        self._log.write_event("link_down", {"reason": "agent disconnected"})
+        self._set_state(LinkState.IDLE)
+        self._log.close()
+        log.info("Agent session %s detached", self.device.id)
+
+    def feed(self, data: bytes) -> None:
+        """MAVLink arriving from the agent. Same path as a dialled link."""
+        self._ingest(data)
+
+    async def send(self, data: bytes) -> bool:
+        """Commands going back out to the vehicle, via the agent."""
+        if not self._running:
+            return False
+        try:
+            ok = await self._send_upstream(data)
+        except Exception:  # noqa: BLE001 — a dead agent is not a hub failure
+            return False
+        if ok:
+            self.bytes_tx += len(data)
+        return ok
+
+    def status(self) -> dict:
+        return {**super().status(), "attach": "agent"}

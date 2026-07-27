@@ -17,6 +17,7 @@ dependencies = [
 websocket = ["aiohttp>=3.9"]
 oidc = ["PyJWT>=2.8", "cryptography>=42"]
 crypto = ["cryptography>=42"]
+router = ["aiohttp>=3.9", "pyserial-asyncio>=0.6"]
 dev = ["pytest", "pytest-asyncio", "pytest-timeout"]
 all = ["aiohttp>=3.9", "PyJWT>=2.8", "cryptography>=42"]
 
@@ -24,6 +25,7 @@ all = ["aiohttp>=3.9", "PyJWT>=2.8", "cryptography>=42"]
 mavguard = "mavguard.cli:main"
 mavguard-sim = "mavguard.sim.fake_fc:main"
 mavguard-hub = "mavguard.hub.cli:main"
+mavguard-router = "mavguard.router.cli:main"
 
 [tool.hatch.build.targets.wheel]
 # The web UI ships inside the package — the broker serves it off disk.

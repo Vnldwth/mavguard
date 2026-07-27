@@ -45,3 +45,14 @@ enabled = true
 cache_dir = "/var/lib/mavguard-hub/tiles"
 cache_max_mb = 512
 timeout_s = 10.0
+
+# mavguard-router agents. A router runs beside a vehicle the hub can't reach —
+# a laptop holding a telemetry radio, a Pi wired to the flight controller —
+# and connects outbound, which is the only direction that works from an
+# arbitrary network.
+#
+# An empty token list means any router that can reach the hub may register a
+# vehicle. Fine on a trusted LAN; set tokens for anything exposed.
+[agents]
+tokens = []
+remember = true

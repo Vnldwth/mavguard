@@ -32,6 +32,7 @@ def load_hub_config(path: Path) -> HubConfig:
     log_raw = raw.get("log", {})
     auth_raw = raw.get("auth", {})
     tiles_raw = raw.get("tiles", {})
+    agents_raw = raw.get("agents", {})
 
     known = set(HubConfig.__dataclass_fields__) - {"log", "auth", "tiles"}
     cfg = HubConfig(**{k: v for k, v in hub_raw.items() if k in known})
@@ -45,6 +46,11 @@ def load_hub_config(path: Path) -> HubConfig:
         tile_known = set(TileConfig.__dataclass_fields__)
         cfg.tiles = TileConfig(**{k: v for k, v in tiles_raw.items()
                                   if k in tile_known})
+    if agents_raw:
+        if "tokens" in agents_raw:
+            cfg.agent_tokens = list(agents_raw["tokens"])
+        if "remember" in agents_raw:
+            cfg.remember_agents = bool(agents_raw["remember"])
     return cfg
 
 

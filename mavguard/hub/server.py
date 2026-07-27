@@ -29,8 +29,8 @@ from urllib.parse import quote
 from aiohttp import ClientError, ClientSession, ClientTimeout, WSMsgType, web
 
 from mavguard.hub.logstore import LogConfig, LogStore
-from mavguard.hub.registry import DeviceRegistry
-from mavguard.hub.session import DeviceSession, LinkState
+from mavguard.hub.registry import DeviceRegistry, slugify
+from mavguard.hub.session import AgentSession, DeviceSession, LinkState
 from mavguard.hub.tiles import (
     USER_AGENT, TileCache, TileConfig, content_type_of,
     validate as validate_tile)
@@ -77,6 +77,13 @@ class HubConfig:
     log: LogConfig = field(default_factory=LogConfig)
     auth: AuthInfo = field(default_factory=AuthInfo)
     tiles: TileConfig = field(default_factory=TileConfig)
+    # Shared secrets a mavguard-router must present to attach. Empty means
+    # any router that can reach the hub may register a vehicle — acceptable
+    # on a trusted LAN, not on anything exposed.
+    agent_tokens: list[str] = field(default_factory=list)
+    # Whether an agent's device entry survives it disconnecting. Keeping it
+    # means the roster remembers a field kit between outings.
+    remember_agents: bool = True
 
 
 class Hub:
@@ -106,6 +113,7 @@ class Hub:
         self._app.router.add_get("/api/devices/{device_id}/log", self._api_log)
         self._app.router.add_get("/api/tiles/{layer}/{z}/{x}/{y}", self._api_tile)
         self._app.router.add_get("/hub", self._ws_hub)
+        self._app.router.add_get("/agent", self._ws_agent)
         self._app.router.add_get("/device/{device_id}/mavlink", self._ws_mavlink)
         self._app.router.add_get("/device/{device_id}/control", self._ws_control)
         if UI_DIR.is_dir():
@@ -158,6 +166,11 @@ class Hub:
         device = self._registry.get(device_id)
         if device is None:
             return None
+        if device.attach == "agent":
+            # Nothing to dial: the agent brings its own connection, or the
+            # device is simply offline until it comes back.
+            return self._sessions.get(device_id)
+
         session = self._sessions.get(device_id)
         if session is None:
             session = DeviceSession(device, self._logs.for_device(device_id),
@@ -436,6 +449,117 @@ class Hub:
             return
         with contextlib.suppress(ConnectionResetError, RuntimeError):
             await ws.send_json(msg)
+
+    # ── agent attachment ─────────────────────────────────────────
+
+    async def _ws_agent(self, request: web.Request) -> web.WebSocketResponse:
+        """A mavguard-router attaching a vehicle it can see and we can't.
+
+        The hub dials devices that have a reachable address. A laptop holding
+        a radio at a field site has none — it is behind whatever network it is
+        on — so the router connects outbound and hands us the stream. From
+        here on the device behaves like any other in the roster.
+        """
+        ws = web.WebSocketResponse(heartbeat=20, max_msg_size=4 * 1024 * 1024)
+        await ws.prepare(request)
+        peer = request.remote or "unknown"
+
+        try:
+            first = await asyncio.wait_for(ws.receive(), timeout=15)
+        except asyncio.TimeoutError:
+            await ws.close(code=4008, message=b"no registration")
+            return ws
+        if first.type != WSMsgType.TEXT:
+            await ws.close(code=4008, message=b"expected registration")
+            return ws
+
+        try:
+            reg = json.loads(first.data)
+        except json.JSONDecodeError:
+            await ws.close(code=4008, message=b"malformed registration")
+            return ws
+
+        if self._config.agent_tokens and \
+                reg.get("token") not in self._config.agent_tokens:
+            log.warning("Agent from %s refused: bad token", peer)
+            await self._send(ws, {"op": "error", "reason": "bad token"})
+            await ws.close(code=4003, message=b"unauthorized")
+            return ws
+
+        name = (reg.get("name") or "").strip()
+        if not name:
+            await self._send(ws, {"op": "error", "reason": "name is required"})
+            await ws.close(code=4008, message=b"name required")
+            return ws
+
+        device = self._register_agent_device(reg, name, peer)
+        if device is None:
+            await self._send(ws, {"op": "error", "reason": "device id in use"})
+            await ws.close(code=4009, message=b"id in use")
+            return ws
+
+        async def send_upstream(data: bytes) -> bool:
+            if ws.closed:
+                return False
+            with contextlib.suppress(ConnectionResetError, RuntimeError):
+                await ws.send_bytes(data)
+                return True
+            return False
+
+        session = AgentSession(device, self._logs.for_device(device.id),
+                               send=send_upstream,
+                               on_change=self._broadcast_status_for)
+        self._sessions[device.id] = session
+        await session.start()
+        await self._send(ws, {"op": "registered", "device_id": device.id})
+        await self._broadcast_roster()
+        log.info("Agent %s attached from %s as %s", name, peer, device.id)
+
+        try:
+            async for msg in ws:
+                if msg.type == WSMsgType.BINARY:
+                    session.feed(msg.data)
+                elif msg.type == WSMsgType.TEXT:
+                    # Reserved for agent-side status; ignore unknown chatter
+                    # rather than dropping a live vehicle link over it.
+                    pass
+        except (ConnectionResetError, OSError):
+            pass
+        finally:
+            await session.stop()
+            self._sessions.pop(device.id, None)
+            if not self._config.remember_agents:
+                with contextlib.suppress(KeyError):
+                    self._registry.remove(device.id)
+                self._logs.drop(device.id)
+            await self._broadcast_roster()
+            log.info("Agent %s detached", device.id)
+        return ws
+
+    def _register_agent_device(self, reg: dict, name: str, peer: str):
+        """Create or reuse the roster entry for an attaching agent."""
+        agent_id = (reg.get("agent_id") or "").strip()
+        source = (reg.get("source") or "").strip() or f"agent@{peer}"
+
+        # A returning field kit should reclaim its own entry, not accumulate
+        # "field-quad-2", "field-quad-3" every time it reconnects.
+        if agent_id:
+            for dev in self._registry.all():
+                if dev.agent_id == agent_id:
+                    return self._registry.update(
+                        dev.id, name=name, source=source, attach="agent",
+                        enabled=True)
+
+        existing = self._registry.get(slugify(name))
+        if existing is not None:
+            if existing.attach != "agent":
+                return None            # don't hijack a dialled device's entry
+            return self._registry.update(existing.id, name=name, source=source,
+                                         agent_id=agent_id, enabled=True)
+
+        return self._registry.add(name=name, host="", attach="agent",
+                                  source=source, agent_id=agent_id,
+                                  notes=reg.get("notes", ""))
 
     # ── per-device relays ────────────────────────────────────────
 

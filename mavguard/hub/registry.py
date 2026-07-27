@@ -18,6 +18,15 @@ from pathlib import Path
 log = logging.getLogger(__name__)
 
 VALID_TRANSPORTS = ("tcp", "websocket")
+
+# How the hub gets a link to this device.
+#   dial  — the hub opens a connection to host:port. Needs the device to be
+#           reachable, which rules out anything behind NAT or on a field
+#           network the hub can't route to.
+#   agent — a mavguard-router runs beside the vehicle (on the laptop holding
+#           the radio, say) and connects *outbound* to the hub, which is the
+#           only direction that works from an arbitrary network.
+VALID_ATTACH = ("dial", "agent")
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
 
 
@@ -40,6 +49,11 @@ class Device:
     # browser would arrive as the hub's single shared socket.
     ws_port: int = 5780
     transport: str = "tcp"
+    attach: str = "dial"
+    # Set for agent-attached devices: what the router is reading from, shown
+    # in the roster so "Field quad" says whether it's on a radio or a cable.
+    source: str = ""
+    agent_id: str = ""
     # Whether the hub maintains a persistent session. A disabled device stays
     # in the roster but the hub won't dial it — useful for a bench rig that's
     # powered down without losing its entry.
@@ -51,17 +65,25 @@ class Device:
     def validate(self) -> None:
         if not self.name.strip():
             raise ValueError("name is required")
-        if not self.host.strip():
+        if self.attach != "agent" and not self.host.strip():
             raise ValueError("host is required")
         if self.transport not in VALID_TRANSPORTS:
             raise ValueError(
                 f"transport must be one of {', '.join(VALID_TRANSPORTS)}")
+        if self.attach not in VALID_ATTACH:
+            raise ValueError(
+                f"attach must be one of {', '.join(VALID_ATTACH)}")
+        # An agent brings its own connection, so it needs no reachable host.
+        if self.attach == "agent":
+            return
         for label, p in (("port", self.port), ("control_port", self.control_port),
                          ("ws_port", self.ws_port)):
             if not isinstance(p, int) or not (1 <= p <= 65535):
                 raise ValueError(f"{label} must be 1-65535")
 
     def endpoint(self) -> str:
+        if self.attach == "agent":
+            return self.source or "agent"
         if self.transport == "websocket":
             return f"ws://{self.host}:{self.port}"
         return f"tcp://{self.host}:{self.port}"
