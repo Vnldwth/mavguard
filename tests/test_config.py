@@ -20,7 +20,10 @@ def test_defaults(tmp_path):
     assert cfg.protocol.default_role == "observer"
     assert cfg.roles.pilots == []
     assert cfg.roles.payload_ops == []
-    assert cfg.security.oidc.audience == "mavguard"
+    # Was "mavguard" — but providers put the *client_id* in `aud`, so a
+    # literal app-name default silently failed every token. Empty now, and
+    # filled from client_id when that is set.
+    assert cfg.security.oidc.audience == ""
 
 
 def test_notifications_section(tmp_path):

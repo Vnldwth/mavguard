@@ -144,6 +144,7 @@ class Broker:
                 payload_op_groups=oidc_cfg.payload_op_groups,
                 public_key_file=oidc_cfg.public_key_file or None,
                 jwks_cache_ttl=oidc_cfg.jwks_cache_ttl,
+                groups_claim=oidc_cfg.groups_claim,
             )
         if config.security.tier == "token":
             return TokenSecurity(config.security.token.tokens_file)
@@ -166,8 +167,30 @@ class Broker:
             elif t == "websocket":
                 if not HAS_WEBSOCKET:
                     raise RuntimeError("aiohttp required for WebSocket: pip install 'mavguard[websocket]'")
-                transports.append(WebSocketClientTransport(clients.websocket.bind, clients.websocket.port))
+                transports.append(WebSocketClientTransport(
+                    clients.websocket.bind, clients.websocket.port,
+                    auth_info=self.auth_info()))
         return transports
+
+    def auth_info(self) -> dict:
+        """What a browser needs to log in, or that it needn't.
+
+        Only ever describes a PKCE public-client flow, so nothing secret is
+        exposed: the client_id is public by design, and there is no secret to
+        leak. A broker on the `minimal` or `token` tier reports
+        required=False, which is what lets a field laptop with no network
+        reach the vehicle at all.
+        """
+        if self._config.security.tier != "oidc":
+            return {"required": False, "tier": self._config.security.tier}
+        oidc = self._config.security.oidc
+        return {
+            "required": True,
+            "tier": "oidc",
+            "issuer": oidc.issuer,
+            "client_id": oidc.client_id,
+            "scopes": oidc.scopes,
+        }
 
     def _resolve_role(self, client_id: str) -> Role:
         if client_id in self._pilot_ids:

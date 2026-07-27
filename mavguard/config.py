@@ -68,11 +68,23 @@ class TokenSecurityConfig:
 @dataclass
 class OidcSecurityConfig:
     issuer: str = ""
-    audience: str = "mavguard"
+    # Providers put the *client_id* in the `aud` claim, so audience must equal
+    # client_id unless a custom mapping says otherwise. Getting this wrong
+    # fails every token and silently makes everyone an observer.
+    audience: str = ""
+    client_id: str = ""
+    scopes: list[str] = field(
+        default_factory=lambda: ["openid", "profile", "email", "groups"])
     pilot_groups: list[str] = field(default_factory=list)
     payload_op_groups: list[str] = field(default_factory=list)
     public_key_file: str = ""
     jwks_cache_ttl: int = 3600
+    groups_claim: str = "groups"
+
+    def __post_init__(self) -> None:
+        # One less way to misconfigure it.
+        if not self.audience and self.client_id:
+            self.audience = self.client_id
 
 
 @dataclass

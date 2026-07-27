@@ -36,6 +36,29 @@ UI_DIR = Path(__file__).resolve().parent.parent / "ui"
 
 
 @dataclass
+class AuthInfo:
+    """What the UI needs to start a login against the identity provider.
+
+    Nothing here is secret. The flow is PKCE with a public client, so there is
+    no client secret to hold — which is the only shape that works in a browser.
+    Leave `required` false for offline/field deployments that can't reach an
+    identity provider at all.
+    """
+
+    required: bool = False
+    issuer: str = ""
+    client_id: str = ""
+    scopes: list[str] = field(
+        default_factory=lambda: ["openid", "profile", "email", "groups"])
+
+    def to_dict(self) -> dict:
+        if not self.required:
+            return {"required": False}
+        return {"required": True, "tier": "oidc", "issuer": self.issuer,
+                "client_id": self.client_id, "scopes": self.scopes}
+
+
+@dataclass
 class HubConfig:
     bind: str = "0.0.0.0"
     port: int = 5800
@@ -47,6 +70,7 @@ class HubConfig:
     # anyone who can reach it.
     allow_device_edit: bool = True
     log: LogConfig = field(default_factory=LogConfig)
+    auth: AuthInfo = field(default_factory=AuthInfo)
 
 
 class Hub:
@@ -70,6 +94,8 @@ class Hub:
     def _setup_routes(self) -> None:
         self._app.router.add_get("/", self._serve_ui)
         self._app.router.add_get("/api/mode", self._api_mode)
+        # The OAuth provider redirects back here; the page finishes the flow.
+        self._app.router.add_get("/auth/callback", self._serve_ui)
         self._app.router.add_get("/api/devices/{device_id}/log", self._api_log)
         self._app.router.add_get("/hub", self._ws_hub)
         self._app.router.add_get("/device/{device_id}/mavlink", self._ws_mavlink)
@@ -156,6 +182,7 @@ class Hub:
             "mode": "hub",
             "device_count": len(self._registry),
             "allow_device_edit": self._config.allow_device_edit,
+            "auth": self._config.auth.to_dict(),
         })
 
     async def _api_log(self, request: web.Request) -> web.StreamResponse:

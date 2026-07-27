@@ -37,22 +37,26 @@ mode = "open"
 disconnect_timeout_s = 5.0
 request_timeout_s = 30.0
 
-# ⚠️ minimal + default_role = "pilot" means everyone past the Pangolin gate is
-# a pilot, and the Authentik group -> role mapping is inert. Acceptable only
-# because this drives a simulator. Switch to tier = "oidc" and default_role =
-# "observer" before this ever fronts a real airframe.
+# Authentik decides who may command this vehicle. The broker verifies the JWT
+# signature itself against the provider's JWKS, so nothing between the operator
+# and the aircraft — including a mavguard hub — can assert a role.
 [security]
-tier = "minimal"
+tier = "oidc"
 
 [security.oidc]
 issuer = "https://auth.example.com/application/o/mavguard/"
-audience = "mavguard"
+# `aud` carries the client_id; audience defaults to client_id when omitted.
+client_id = "25fQzlYswB0Ch3LwtWSLcmYW4EpT1ZZwXTOPofoy"
+scopes = ["openid", "profile", "email", "groups"]
 pilot_groups = ["mavguard-pilots"]
 payload_op_groups = ["mavguard-payload-ops"]
+groups_claim = "groups"
 jwks_cache_ttl = 3600
 
 [protocol]
-default_role = "pilot"
+# Anyone who authenticates but holds neither role gets telemetry only.
+# Un-authenticated clients never get past this either.
+default_role = "observer"
 payload_bypass_ownership = true
 
 [notifications]

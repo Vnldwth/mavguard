@@ -26,11 +26,14 @@ except ImportError:
 
 
 class WebSocketClientTransport(ClientTransport):
-    def __init__(self, bind: str, port: int):
+    def __init__(self, bind: str, port: int, auth_info: dict | None = None):
         if not HAS_AIOHTTP:
             raise RuntimeError("aiohttp required for WebSocket transport: pip install 'mavguard[websocket]'")
         self._bind = bind
         self._port = port
+        # What the UI needs to start a login, or None when this broker doesn't
+        # require one (offline/field use).
+        self._auth_info = auth_info or {"required": False}
         self._app: web.Application | None = None
         self._runner: web.AppRunner | None = None
         self._clients: dict[str, web.WebSocketResponse] = {}
@@ -55,6 +58,7 @@ class WebSocketClientTransport(ClientTransport):
         self._app.router.add_get("/mavlink", self._handle_ws)
         self._app.router.add_get("/control", self._handle_control_ws)
         self._app.router.add_get("/api/mode", self._api_mode)
+        self._app.router.add_get("/auth/callback", self._serve_ui)
 
         ui_dir = Path(__file__).parent.parent / "ui"
         if ui_dir.is_dir():
@@ -77,8 +81,11 @@ class WebSocketClientTransport(ClientTransport):
         The same page is served by both; this is how it decides whether to
         show a device roster or connect straight to whoever served it. A
         field laptop with no hub gets the direct path automatically.
+
+        The auth block tells the UI whether to log in and where. It carries
+        no secret — the client_id is public by design in a PKCE flow.
         """
-        return web.json_response({"mode": "direct"})
+        return web.json_response({"mode": "direct", "auth": self._auth_info})
 
     async def _handle_ws(self, request: web.Request) -> web.WebSocketResponse:
         ws = web.WebSocketResponse()

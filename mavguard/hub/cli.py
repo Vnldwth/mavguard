@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 
 from mavguard.hub.logstore import LogConfig
-from mavguard.hub.server import Hub, HubConfig
+from mavguard.hub.server import AuthInfo, Hub, HubConfig
 
 if sys.version_info >= (3, 11):
     import tomllib
@@ -29,12 +29,16 @@ def load_hub_config(path: Path) -> HubConfig:
 
     hub_raw = raw.get("hub", {})
     log_raw = raw.get("log", {})
+    auth_raw = raw.get("auth", {})
 
-    known = set(HubConfig.__dataclass_fields__) - {"log"}
+    known = set(HubConfig.__dataclass_fields__) - {"log", "auth"}
     cfg = HubConfig(**{k: v for k, v in hub_raw.items() if k in known})
     if log_raw:
         log_known = set(LogConfig.__dataclass_fields__)
         cfg.log = LogConfig(**{k: v for k, v in log_raw.items() if k in log_known})
+    if auth_raw:
+        auth_known = set(AuthInfo.__dataclass_fields__)
+        cfg.auth = AuthInfo(**{k: v for k, v in auth_raw.items() if k in auth_known})
     return cfg
 
 

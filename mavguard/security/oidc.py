@@ -1,13 +1,20 @@
-"""OIDC security plugin — validates Authentik JWTs and maps groups to roles.
+"""OIDC security plugin — validates JWTs and maps groups to roles.
 
-Supports two modes:
-  - Online: fetches JWKS from the Authentik well-known endpoint
-  - Offline: uses a pre-shared public key (for air-gapped deployments)
+This is the tier that makes the role gate mean something: the aircraft's
+broker verifies the token signature itself, so nothing between the operator
+and the vehicle — including a mavguard hub — can claim a role it wasn't
+granted.
+
+Two modes:
+  - Online: resolves the JWKS URI from the provider's discovery document and
+    fetches signing keys from it.
+  - Offline: uses a pre-shared public key, for air-gapped aircraft that can't
+    reach the identity provider in the field.
 
 Group→role mapping is configured in TOML:
   [security.oidc]
   issuer = "https://auth.example.com/application/o/mavguard/"
-  audience = "mavguard"
+  audience = "<client_id>"          # providers put the client_id in `aud`
   pilot_groups = ["mavguard-pilots"]
   payload_op_groups = ["mavguard-payload-ops"]
   jwks_cache_ttl = 3600
@@ -18,6 +25,8 @@ from __future__ import annotations
 import json
 import logging
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +43,44 @@ try:
 except ImportError:
     HAS_PYJWT = False
 
+DISCOVERY_SUFFIX = ".well-known/openid-configuration"
+DISCOVERY_TIMEOUT = 10
+
+
+def _make_jwks_client(uri: str, cache_ttl: int):
+    """PyJWT renamed the key-cache lifetime argument between releases
+    (`cache_ttl` → `lifespan`), so bind whichever this version accepts."""
+    import inspect
+
+    params = inspect.signature(PyJWKClient.__init__).parameters
+    for name in ("lifespan", "cache_ttl"):
+        if name in params:
+            return PyJWKClient(uri, **{name: cache_ttl})
+    return PyJWKClient(uri)
+
+
+def discover_jwks_uri(issuer: str, timeout: int = DISCOVERY_TIMEOUT) -> str | None:
+    """Resolve the JWKS URI from the provider's discovery document.
+
+    Providers disagree on the path — Keycloak serves
+    `{issuer}/protocol/openid-connect/certs`, Authentik `{issuer}jwks/`.
+    Guessing gets it wrong silently: every token fails to validate and every
+    operator quietly becomes an observer. Ask the provider instead.
+    """
+    url = issuer.rstrip("/") + "/" + DISCOVERY_SUFFIX
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
+            doc = json.loads(resp.read().decode())
+    except (urllib.error.URLError, OSError, json.JSONDecodeError, ValueError) as e:
+        log.warning("OIDC: discovery failed at %s (%s)", url, e)
+        return None
+
+    jwks_uri = doc.get("jwks_uri")
+    if not jwks_uri:
+        log.warning("OIDC: discovery document at %s has no jwks_uri", url)
+        return None
+    return jwks_uri
+
 
 class OidcSecurity(SecurityPlugin):
     def __init__(
@@ -44,28 +91,53 @@ class OidcSecurity(SecurityPlugin):
         payload_op_groups: list[str] | None = None,
         public_key_file: str | None = None,
         jwks_cache_ttl: int = 3600,
+        groups_claim: str = "groups",
+        require_discovery: bool = False,
     ):
         if not HAS_PYJWT:
-            raise RuntimeError("PyJWT is required for OIDC security: pip install 'mavguard[oidc]'")
+            raise RuntimeError(
+                "PyJWT is required for OIDC security: pip install 'mavguard[oidc]'")
 
         self._issuer = issuer.rstrip("/")
         self._audience = audience
         self._pilot_groups = set(pilot_groups or [])
         self._payload_op_groups = set(payload_op_groups or [])
         self._jwks_cache_ttl = jwks_cache_ttl
+        self._groups_claim = groups_claim
 
         self._public_key: Any = None
+        self._jwks_client: PyJWKClient | None = None
+        self._jwks_uri: str | None = None
+
         if public_key_file:
             self._public_key = Path(public_key_file).read_text()
             log.info("OIDC: using static public key from %s", public_key_file)
+        else:
+            self._jwks_uri = discover_jwks_uri(self._issuer)
+            if self._jwks_uri:
+                self._jwks_client = _make_jwks_client(self._jwks_uri,
+                                                      jwks_cache_ttl)
+                log.info("OIDC: JWKS from %s (ttl=%ds)", self._jwks_uri,
+                         jwks_cache_ttl)
+            elif require_discovery:
+                raise RuntimeError(
+                    f"OIDC discovery failed for issuer {self._issuer!r} and "
+                    "require_discovery is set")
+            else:
+                # Deferred rather than fatal: an aircraft that boots before its
+                # network is up should keep retrying, not refuse to start. Until
+                # it succeeds, no token validates and everyone is an observer —
+                # which is the safe direction to fail.
+                log.error("OIDC: discovery failed; will retry on first auth. "
+                          "Until it succeeds, all clients are observers.")
 
-        self._jwks_client: PyJWKClient | None = None
-        if not self._public_key:
-            jwks_uri = f"{self._issuer}/protocol/openid-connect/certs"
-            self._jwks_client = PyJWKClient(jwks_uri, cache_ttl=jwks_cache_ttl)
-            log.info("OIDC: JWKS from %s (ttl=%ds)", jwks_uri, jwks_cache_ttl)
+        if not self._pilot_groups and not self._payload_op_groups:
+            log.warning("OIDC: no pilot_groups or payload_op_groups configured "
+                        "— every authenticated client will be an observer")
 
         self._authenticated_clients: dict[str, dict] = {}
+
+    # ── authentication ───────────────────────────────────────────
 
     async def authenticate(self, client_id: str, credentials: dict) -> bool:
         token = credentials.get("token") or credentials.get("id_token")
@@ -77,23 +149,34 @@ class OidcSecurity(SecurityPlugin):
             return False
 
         self._authenticated_clients[client_id] = claims
-        log.info(
-            "OIDC auth OK: client=%s sub=%s groups=%s",
-            client_id,
-            claims.get("sub"),
-            claims.get("groups", []),
-        )
+        log.info("OIDC auth OK: client=%s sub=%s user=%s groups=%s → %s",
+                 client_id, claims.get("sub"),
+                 claims.get("preferred_username"),
+                 claims.get(self._groups_claim, []),
+                 self.resolve_role(claims).value)
         return True
+
+    def forget(self, client_id: str) -> None:
+        self._authenticated_clients.pop(client_id, None)
+
+    # ── authorization ────────────────────────────────────────────
 
     def authorize_claim(self, client_id: str) -> bool:
         claims = self._authenticated_clients.get(client_id)
         if not claims:
             return False
-        role = self.resolve_role(claims)
-        return role == Role.PILOT
+        if self._is_expired(claims):
+            log.info("OIDC: token for %s expired — dropping to observer",
+                     client_id)
+            self.forget(client_id)
+            return False
+        return self.resolve_role(claims) == Role.PILOT
 
     def resolve_role(self, claims: dict) -> Role:
-        groups = set(claims.get("groups", []))
+        groups = claims.get(self._groups_claim) or []
+        if isinstance(groups, str):
+            groups = [groups]
+        groups = set(groups)
         if groups & self._pilot_groups:
             return Role.PILOT
         if groups & self._payload_op_groups:
@@ -102,7 +185,7 @@ class OidcSecurity(SecurityPlugin):
 
     def get_role_for_client(self, client_id: str) -> Role:
         claims = self._authenticated_clients.get(client_id)
-        if not claims:
+        if not claims or self._is_expired(claims):
             return Role.OBSERVER
         return self.resolve_role(claims)
 
@@ -110,38 +193,56 @@ class OidcSecurity(SecurityPlugin):
         claims = self._authenticated_clients.get(client_id)
         if not claims:
             return None
-        return claims.get("preferred_username") or claims.get("name") or claims.get("sub")
+        return (claims.get("preferred_username") or claims.get("name")
+                or claims.get("email") or claims.get("sub"))
+
+    @staticmethod
+    def _is_expired(claims: dict) -> bool:
+        exp = claims.get("exp")
+        return bool(exp) and time.time() >= exp
+
+    # ── token validation ─────────────────────────────────────────
+
+    def _signing_key_for(self, token: str):
+        if self._jwks_client is None:
+            # Discovery failed at startup — try again now that we may have a
+            # network. Costs one HTTP round trip per auth until it works.
+            self._jwks_uri = discover_jwks_uri(self._issuer)
+            if not self._jwks_uri:
+                return None
+            self._jwks_client = _make_jwks_client(self._jwks_uri,
+                                                  self._jwks_cache_ttl)
+            log.info("OIDC: discovery recovered, JWKS from %s", self._jwks_uri)
+        return self._jwks_client.get_signing_key_from_jwt(token).key
 
     def _validate_token(self, token: str) -> dict | None:
         try:
             if self._public_key:
-                claims = pyjwt.decode(
-                    token,
-                    self._public_key,
-                    algorithms=["RS256", "ES256"],
-                    audience=self._audience,
-                    issuer=self._issuer,
-                )
-            elif self._jwks_client:
-                signing_key = self._jwks_client.get_signing_key_from_jwt(token)
-                claims = pyjwt.decode(
-                    token,
-                    signing_key.key,
-                    algorithms=["RS256", "ES256"],
-                    audience=self._audience,
-                    issuer=self._issuer,
-                )
+                key = self._public_key
             else:
-                return None
+                key = self._signing_key_for(token)
+                if key is None:
+                    return None
 
-            return claims
+            return pyjwt.decode(
+                token,
+                key,
+                algorithms=["RS256", "ES256"],
+                audience=self._audience,
+                issuer=self._issuer,
+                options={"require": ["exp", "iss", "aud"]},
+            )
 
         except pyjwt.ExpiredSignatureError:
             log.warning("OIDC: token expired")
         except pyjwt.InvalidAudienceError:
-            log.warning("OIDC: invalid audience")
+            log.warning("OIDC: wrong audience (expecting %r) — check that "
+                        "security.oidc.audience matches the client_id",
+                        self._audience)
         except pyjwt.InvalidIssuerError:
-            log.warning("OIDC: invalid issuer")
+            log.warning("OIDC: wrong issuer (expecting %r)", self._issuer)
+        except pyjwt.InvalidSignatureError:
+            log.warning("OIDC: bad signature")
         except Exception:
             log.exception("OIDC: token validation failed")
         return None

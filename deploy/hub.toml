@@ -20,3 +20,12 @@ directory = "/var/lib/mavguard-hub/logs"
 snapshot_interval_s = 10.0
 retention_days = 30
 max_read_lines = 5000
+
+# The hub serves this to the UI so a browser knows where to sign in. It holds
+# no secret and verifies nothing itself — each vehicle's broker validates the
+# token it receives. Leave required = false for offline/field hubs.
+[auth]
+required = true
+issuer = "https://auth.example.com/application/o/mavguard/"
+client_id = "25fQzlYswB0Ch3LwtWSLcmYW4EpT1ZZwXTOPofoy"
+scopes = ["openid", "profile", "email", "groups"]

@@ -143,6 +143,15 @@ html,body{height:100%;font-family:var(--font);background:var(--bg);color:var(--t
 .modal-error{font-size:11px;color:var(--red);margin-top:10px;min-height:14px}
 .modal-hint{font-size:10px;color:var(--text3);line-height:1.5;margin-top:12px;padding-top:10px;border-top:1px solid var(--border)}
 
+/* Identity */
+.ident{display:flex;align-items:center;gap:8px;background:var(--surface2);border:1px solid var(--border);border-radius:5px;padding:7px 9px}
+.ident-name{font-size:12px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ident-exp{font-family:var(--mono);font-size:10px;color:var(--text3);margin-left:auto}
+.role-badge{font-family:var(--mono);font-size:10px;padding:2px 7px;border-radius:3px;text-transform:uppercase;letter-spacing:0.5px}
+.role-badge.pilot{background:var(--accent-dim);color:var(--accent)}
+.role-badge.payload-op{background:rgba(168,85,247,0.15);color:var(--purple)}
+.role-badge.observer{background:rgba(100,116,139,0.15);color:var(--text3)}
+
 /* Settings / simulator */
 .settings{margin-bottom:12px}
 .sim-head{display:flex;align-items:center;gap:8px;margin-bottom:8px}
@@ -174,6 +183,7 @@ html,body{height:100%;font-family:var(--font);background:var(--bg);color:var(--t
   <header class="header">
     <div class="logo">MAVGUARD<span>web ui</span></div>
     <div class="conn-status">
+      <span class="role-badge observer" id="role-badge" hidden>observer</span>
       <div class="conn-dot off" id="dot-mav"></div>
       <span id="label-mav">MAVLink: --</span>
       <div class="conn-dot off" id="dot-ctrl" style="margin-left:12px"></div>
@@ -237,6 +247,8 @@ html,body{height:100%;font-family:var(--font);background:var(--bg);color:var(--t
   </div>
 
   <div class="control-panel">
+    <div id="identity" hidden style="margin-bottom:12px"></div>
+
     <!-- Hub mode: roster of devices the hub holds sessions with -->
     <div id="hub-panel" hidden>
       <div class="panel-title">
@@ -354,12 +366,187 @@ const state = {
   flight_mode:'', satellites:0, fix_type:0
 };
 
+// --- Identity (OIDC, authorization code + PKCE) ---
+//
+// The browser gets a token from the identity provider and presents it to the
+// *vehicle's* broker, which verifies the signature itself. Nothing in between
+// — including a mavguard hub — can grant a role it wasn't given, because none
+// of them hold the signing key.
+//
+// PKCE with a public client: there is no client secret, because a browser
+// cannot keep one. The code_verifier never leaves this tab.
+
+const AUTH_KEY = 'mavguard.auth';
+const PKCE_KEY = 'mavguard.pkce';
+
+let authConfig = {required: false};
+let identity = null;      // {token, expires_at, name, groups}
+
+function b64url(bytes) {
+  return btoa(String.fromCharCode(...new Uint8Array(bytes)))
+    .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function randomVerifier() {
+  return b64url(crypto.getRandomValues(new Uint8Array(32)));
+}
+
+async function challengeFor(verifier) {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier));
+  return b64url(digest);
+}
+
+function decodeJwt(token) {
+  try {
+    const part = token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
+    return JSON.parse(atob(part.padEnd(part.length + (4 - part.length % 4) % 4, '=')));
+  } catch (e) { return null; }
+}
+
+function loadIdentity() {
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(AUTH_KEY) || 'null');
+    // A token that's already expired is worse than none — it produces a
+    // confusing "logged in but everything is denied" state.
+    if (saved && saved.expires_at > Date.now() / 1000 + 30) return saved;
+  } catch (e) { /* fall through */ }
+  sessionStorage.removeItem(AUTH_KEY);
+  return null;
+}
+
+async function beginLogin() {
+  if (!authConfig.issuer || !authConfig.client_id) {
+    logEvent('Login unavailable: broker sent no issuer', 'denied');
+    return;
+  }
+  const verifier = randomVerifier();
+  const state = randomVerifier();
+  sessionStorage.setItem(PKCE_KEY, JSON.stringify({verifier, state, from: location.pathname}));
+
+  const discovery = await fetchDiscovery();
+  if (!discovery) return;
+
+  const params = new URLSearchParams({
+    response_type: 'code',
+    client_id: authConfig.client_id,
+    redirect_uri: `${location.origin}/auth/callback`,
+    scope: (authConfig.scopes || ['openid', 'profile', 'email', 'groups']).join(' '),
+    state,
+    code_challenge: await challengeFor(verifier),
+    code_challenge_method: 'S256',
+  });
+  location.href = `${discovery.authorization_endpoint}?${params}`;
+}
+
+async function fetchDiscovery() {
+  try {
+    const url = authConfig.issuer.replace(/\/$/, '') + '/.well-known/openid-configuration';
+    const r = await fetch(url);
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    return await r.json();
+  } catch (e) {
+    logEvent(`Identity provider unreachable: ${e.message}`, 'denied');
+    return null;
+  }
+}
+
+async function completeLoginIfReturning() {
+  const params = new URLSearchParams(location.search);
+  const code = params.get('code');
+  if (!code) return false;
+
+  const pending = JSON.parse(sessionStorage.getItem(PKCE_KEY) || 'null');
+  sessionStorage.removeItem(PKCE_KEY);
+  history.replaceState({}, '', location.origin + (pending?.from || '/'));
+
+  if (!pending) { logEvent('Login state missing — start again', 'denied'); return false; }
+  // Guards against an authorization response being replayed at this tab.
+  if (params.get('state') !== pending.state) {
+    logEvent('Login state mismatch — ignoring response', 'denied');
+    return false;
+  }
+
+  const discovery = await fetchDiscovery();
+  if (!discovery) return false;
+
+  try {
+    const r = await fetch(discovery.token_endpoint, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/x-www-form-urlencoded'},
+      body: new URLSearchParams({
+        grant_type: 'authorization_code',
+        code,
+        redirect_uri: `${location.origin}/auth/callback`,
+        client_id: authConfig.client_id,
+        code_verifier: pending.verifier,
+      }),
+    });
+    if (!r.ok) throw new Error(`token endpoint returned ${r.status}`);
+    const tokens = await r.json();
+    const token = tokens.id_token || tokens.access_token;
+    const claims = decodeJwt(token) || {};
+    identity = {
+      token,
+      expires_at: claims.exp || (Date.now() / 1000 + 3600),
+      name: claims.preferred_username || claims.name || claims.email || claims.sub,
+      groups: claims.groups || [],
+    };
+    sessionStorage.setItem(AUTH_KEY, JSON.stringify(identity));
+    logEvent(`Signed in as ${identity.name}`, 'claim');
+    return true;
+  } catch (e) {
+    logEvent(`Sign-in failed: ${e.message}`, 'denied');
+    return false;
+  }
+}
+
+function logout() {
+  identity = null;
+  sessionStorage.removeItem(AUTH_KEY);
+  disconnect();
+  renderIdentity();
+  logEvent('Signed out');
+}
+
+function renderIdentity() {
+  const el = document.getElementById('identity');
+  if (!authConfig.required) { el.hidden = true; return; }
+  el.hidden = false;
+
+  if (!identity) {
+    el.innerHTML = `<button class="ctrl-btn primary" onclick="beginLogin()">Sign in</button>`;
+    return;
+  }
+  const mins = Math.max(0, Math.round((identity.expires_at - Date.now() / 1000) / 60));
+  el.innerHTML = `<div class="ident">
+      <span class="ident-name">${esc(identity.name)}</span>
+      <span class="ident-exp">${mins}m</span>
+      <button class="mini-btn" onclick="logout()">Sign out</button>
+    </div>`;
+}
+
+// A token that expires mid-flight silently downgrades you to observer on the
+// next claim. Warn before that happens rather than after.
+setInterval(() => {
+  if (!identity) return;
+  const left = identity.expires_at - Date.now() / 1000;
+  if (left <= 0) {
+    logEvent('Session expired — sign in again', 'denied');
+    logout();
+  } else if (left < 300 && !identity._warned) {
+    identity._warned = true;
+    logEvent(`Session expires in ${Math.round(left / 60)}m`, 'release');
+  }
+  renderIdentity();
+}, 30000);
+
 // --- Mode detection ---
 //
 // The same page is served by a plain broker and by the hub. Ask which, then
 // show either a device roster or a single-connection form. If /api/mode isn't
 // there at all (an older broker), assume direct — that's the safe fallback.
 
+let myRole = 'observer';
 let appMode = null;          // 'hub' | 'direct'
 let allowDeviceEdit = true;
 
@@ -371,15 +558,26 @@ async function detectMode() {
       const info = await r.json();
       mode = info.mode === 'hub' ? 'hub' : 'direct';
       if (info.allow_device_edit === false) allowDeviceEdit = false;
+      if (info.auth) authConfig = info.auth;
     }
   } catch (e) { /* offline or old broker — direct it is */ }
 
   appMode = mode;
+  identity = loadIdentity();
+  if (authConfig.required) {
+    if (await completeLoginIfReturning()) { /* token now in hand */ }
+  }
+  renderIdentity();
+
   document.getElementById('hub-panel').hidden = mode !== 'hub';
   document.getElementById('direct-panel').hidden = mode === 'hub';
   document.getElementById('btn-add-device').hidden = !allowDeviceEdit;
   document.querySelector('.logo span').textContent = mode === 'hub' ? 'hub' : 'direct';
 
+  if (authConfig.required && !identity) {
+    logEvent('Sign in to connect');
+    return;   // no token, no connection — the broker would deny us anyway
+  }
   if (mode === 'hub') connectHub();
   else prepareDirect();
 }
@@ -436,7 +634,11 @@ function connect(host, port, prefix) {
     enableButtons(true);
     const name = document.getElementById('in-name').value || 'WebUI';
     myClientId = `webui-${name.toLowerCase().replace(/\s+/g,'-')}-${Date.now()%10000}`;
-    wsCtrl.send(JSON.stringify({op:'identify', client_id: myClientId, name}));
+    const ident = {op:'identify', client_id: myClientId, name};
+    // The vehicle's broker verifies this signature itself — the hub relays it
+    // untouched and cannot vouch for a role on our behalf.
+    if (identity) ident.token = identity.token;
+    wsCtrl.send(JSON.stringify(ident));
     wsCtrl.send(JSON.stringify({op:'status'}));
     wsCtrl.send(JSON.stringify({op:'sim_status'}));
     // Client count and battery drift continuously; a slow poll keeps the
@@ -474,9 +676,22 @@ function setDot(which, on) {
 }
 
 function enableButtons(en) {
-  ['btn-claim','btn-release','btn-request','btn-force'].forEach(id => {
-    document.getElementById(id).disabled = !en;
+  // Only pilots may claim, request, or force. Showing these enabled to an
+  // observer just produces a denial they can't act on — the broker is the
+  // authority either way, this only matches the UI to it.
+  const pilot = myRole === 'pilot';
+  ['btn-claim','btn-request','btn-force'].forEach(id => {
+    document.getElementById(id).disabled = !en || !pilot;
   });
+  document.getElementById('btn-release').disabled = !en;
+}
+
+function renderRole() {
+  const el = document.getElementById('role-badge');
+  el.hidden = false;
+  el.className = `role-badge ${myRole}`;
+  el.textContent = myRole;
+  enableButtons(connected);
 }
 
 function sendCtrl(op, extra) {
@@ -502,7 +717,17 @@ function handleControlMsg(msg) {
       return;
     }
     if (ref === 'identify') {
-      logEvent(`Identified as ${msg.client_id} (${msg.role})`);
+      if (msg.result !== 'ok') {
+        logEvent(`Identify rejected: ${msg.reason || 'unknown'}`, 'denied');
+        if (authConfig.required) logout();
+        return;
+      }
+      myRole = msg.role || 'observer';
+      renderRole();
+      logEvent(`Identified as ${msg.client_id} (${myRole})`);
+      if (authConfig.required && identity && myRole === 'observer') {
+        logEvent('Observer: telemetry only. Ask for a pilot group to command.', 'release');
+      }
     } else if (ref === 'claim' && msg.result === 'ok') {
       logEvent('Claimed control', 'claim');
     } else if (ref === 'claim' && msg.result !== 'ok') {
