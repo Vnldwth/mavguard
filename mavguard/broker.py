@@ -87,6 +87,7 @@ class Broker:
         self._security: SecurityPlugin = self._build_security(config)
         self._seq = 0
 
+        self._transport_of: dict[str, str] = {}
         self._client_buffers: dict[str, bytearray] = {}
         self._fc_buffer = bytearray()
 
@@ -211,7 +212,13 @@ class Broker:
         await self._fc.start(self._on_fc_data)
 
         for ct in self._client_transports:
-            await ct.start(self._on_client_connect, self._on_client_data, self._on_client_disconnect)
+            label = type(ct).__name__.replace("ClientTransport", "").lower()
+
+            def _connect(cid, writer, _label=label):
+                self._transport_of[cid] = _label
+                self._on_client_connect(cid, writer)
+
+            await ct.start(_connect, self._on_client_data, self._on_client_disconnect)
             if HAS_WEBSOCKET and isinstance(ct, WebSocketClientTransport):
                 ct.set_control_handler(self._on_control_message)
                 self._ws_transport = ct
@@ -272,7 +279,9 @@ class Broker:
     # ── Client connection lifecycle ──────────────────────────────────
 
     def _on_client_connect(self, client_id: str, writer) -> None:
-        transport_type = client_id.split("-")[0]
+        # Clients may name themselves now, so the id prefix is not a
+        # transport label. Take it from whichever transport reported them.
+        transport_type = self._transport_of.get(client_id, "unknown")
         self._clients[client_id] = Client(
             client_id=client_id,
             transport_type=transport_type,
@@ -286,6 +295,7 @@ class Broker:
 
     def _on_client_disconnect(self, client_id: str) -> None:
         self._clients.pop(client_id, None)
+        self._transport_of.pop(client_id, None)
         self._client_buffers.pop(client_id, None)
 
         ctrl_id = self._client_to_ctrl.pop(client_id, None)

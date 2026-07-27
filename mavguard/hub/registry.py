@@ -35,6 +35,10 @@ class Device:
     host: str
     port: int = 5760
     control_port: int = 5790
+    # Per-browser command authority is relayed over the device's WebSocket
+    # endpoint, because raw TCP gives a client no way to name itself — every
+    # browser would arrive as the hub's single shared socket.
+    ws_port: int = 5780
     transport: str = "tcp"
     # Whether the hub maintains a persistent session. A disabled device stays
     # in the roster but the hub won't dial it — useful for a bench rig that's
@@ -52,7 +56,8 @@ class Device:
         if self.transport not in VALID_TRANSPORTS:
             raise ValueError(
                 f"transport must be one of {', '.join(VALID_TRANSPORTS)}")
-        for label, p in (("port", self.port), ("control_port", self.control_port)):
+        for label, p in (("port", self.port), ("control_port", self.control_port),
+                         ("ws_port", self.ws_port)):
             if not isinstance(p, int) or not (1 <= p <= 65535):
                 raise ValueError(f"{label} must be 1-65535")
 

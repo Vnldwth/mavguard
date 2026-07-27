@@ -24,7 +24,9 @@ import logging
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from aiohttp import WSMsgType, web
+from urllib.parse import quote
+
+from aiohttp import ClientError, ClientSession, WSMsgType, web
 
 from mavguard.hub.logstore import LogConfig, LogStore
 from mavguard.hub.registry import DeviceRegistry
@@ -383,15 +385,85 @@ class Hub:
     # ── per-device relays ────────────────────────────────────────
 
     async def _ws_mavlink(self, request: web.Request) -> web.WebSocketResponse:
+        """Relay one browser's MAVLink stream to a device.
+
+        When the browser names itself, give it a *dedicated* connection to the
+        device's WebSocket endpoint carrying that name. Otherwise every
+        browser would arrive at the device as the hub's single shared socket,
+        indistinguishable from each other — so the device could not attach a
+        per-user role and, under OIDC, would deny everyone's commands.
+
+        Without a client_id we fall back to the shared session, which is fine
+        for a read-only view.
+        """
         device_id = request.match_info["device_id"]
         ws = web.WebSocketResponse(heartbeat=30)
         await ws.prepare(request)
 
+        device = self._registry.get(device_id)
         session = self._sessions.get(device_id)
-        if session is None:
+        if device is None or session is None:
             await ws.close(code=4004, message=b"unknown device")
             return ws
 
+        client_id = (request.query.get("client_id") or "").strip()
+        if client_id:
+            if await self._relay_as_client(ws, device, client_id):
+                return ws
+            log.warning("Per-client relay to %s failed; falling back to the "
+                        "shared session — commands will not carry identity",
+                        device_id)
+
+        await self._relay_shared(ws, device_id, session)
+        return ws
+
+    async def _relay_as_client(self, ws: web.WebSocketResponse, device,
+                               client_id: str) -> bool:
+        """Pipe the browser to its own connection on the device. Returns False
+        if the device's WebSocket endpoint isn't reachable."""
+        url = (f"http://{device.host}:{device.ws_port}/mavlink"
+               f"?client_id={quote(client_id, safe='')}")
+        http = ClientSession()
+        try:
+            upstream = await http.ws_connect(url, heartbeat=30)
+        except (ClientError, OSError, asyncio.TimeoutError) as e:
+            log.info("Device %s has no reachable WebSocket at :%d (%s)",
+                     device.id, device.ws_port, e)
+            await http.close()
+            return False
+
+        log.info("Client %s attached to %s as itself", client_id, device.id)
+        await self._broadcast_roster()
+
+        async def downstream() -> None:
+            try:
+                async for msg in upstream:
+                    if msg.type == WSMsgType.BINARY and not ws.closed:
+                        await ws.send_bytes(msg.data)
+            except (ConnectionResetError, asyncio.CancelledError):
+                pass
+
+        pump = asyncio.create_task(downstream())
+        try:
+            async for msg in ws:
+                if msg.type == WSMsgType.BINARY and not upstream.closed:
+                    await upstream.send_bytes(msg.data)
+        except (ConnectionResetError, OSError):
+            pass
+        finally:
+            pump.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await pump
+            with contextlib.suppress(Exception):
+                await upstream.close()
+            await http.close()
+            log.info("Client %s detached from %s", client_id, device.id)
+            await self._broadcast_roster()
+        return True
+
+    async def _relay_shared(self, ws: web.WebSocketResponse, device_id: str,
+                            session: DeviceSession) -> None:
+        """Anonymous view: fan the shared session's stream out to this browser."""
         self._counter += 1
         sub_id = f"sub-{self._counter}"
 
@@ -402,7 +474,8 @@ class Hub:
                 asyncio.create_task(self._safe_send_bytes(ws, data))
 
         session.subscribe(sub_id, forward)
-        log.info("Subscriber %s attached to %s", sub_id, device_id)
+        log.info("Subscriber %s attached to %s (shared, no identity)",
+                 sub_id, device_id)
         await self._broadcast_roster()
 
         try:
@@ -413,7 +486,6 @@ class Hub:
             session.unsubscribe(sub_id)
             log.info("Subscriber %s detached from %s", sub_id, device_id)
             await self._broadcast_roster()
-        return ws
 
     @staticmethod
     async def _safe_send_bytes(ws: web.WebSocketResponse, data: bytes) -> None:
