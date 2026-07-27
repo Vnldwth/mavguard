@@ -402,13 +402,18 @@ class Hub:
         for device in self._registry.all():
             session = self._sessions.get(device.id)
             entry = {**device.to_dict()}
-            entry["session"] = session.status() if session else {
-                "device_id": device.id,
-                "state": LinkState.IDLE.value,
-                "uptime_s": 0,
-                "subscribers": 0,
-                "vehicle": {},
-            }
+            if session is not None:
+                entry["session"] = {**session.status(),
+                                    "command_relay": self._may_command(session)}
+            else:
+                entry["session"] = {
+                    "device_id": device.id,
+                    "state": LinkState.IDLE.value,
+                    "uptime_s": 0,
+                    "subscribers": 0,
+                    "vehicle": {},
+                    "command_relay": False,
+                }
             devices.append(entry)
         return {"op": "roster", "devices": devices,
                 "allow_device_edit": self._config.allow_device_edit}
@@ -492,6 +497,13 @@ class Hub:
             await ws.close(code=4008, message=b"name required")
             return ws
 
+        # An agent that cannot enforce the gates gets a telemetry-only link.
+        # The authority model lives in the broker, and there is no broker
+        # behind a raw radio feed — relaying commands to one would hand every
+        # viewer full control of the aircraft.
+        caps = set(reg.get("capabilities") or [])
+        has_authority = "authority" in caps
+
         device = self._register_agent_device(reg, name, peer)
         if device is None:
             await self._send(ws, {"op": "error", "reason": "device id in use"})
@@ -509,9 +521,16 @@ class Hub:
         session = AgentSession(device, self._logs.for_device(device.id),
                                send=send_upstream,
                                on_change=self._broadcast_status_for)
+        session.has_authority = has_authority
+        session.agent_ws = ws
         self._sessions[device.id] = session
         await session.start()
-        await self._send(ws, {"op": "registered", "device_id": device.id})
+        if not has_authority:
+            log.warning("Agent %s advertises no authority — link is "
+                        "telemetry-only; commands will not be relayed",
+                        device.id)
+        await self._send(ws, {"op": "registered", "device_id": device.id,
+                              "command_relay": has_authority})
         await self._broadcast_roster()
         log.info("Agent %s attached from %s as %s", name, peer, device.id)
 
@@ -596,6 +615,16 @@ class Hub:
         await self._relay_shared(ws, device_id, session)
         return ws
 
+    @staticmethod
+    def _may_command(session) -> bool:
+        """Whether commands may be relayed to this device at all.
+
+        A dialled device has a broker behind it that enforces the two gates.
+        An agent only does if it says so — otherwise the far end is a bare
+        radio feed with nothing to refuse a command.
+        """
+        return getattr(session, "has_authority", True)
+
     async def _relay_as_client(self, ws: web.WebSocketResponse, device,
                                client_id: str) -> bool:
         """Pipe the browser to its own connection on the device. Returns False
@@ -660,6 +689,8 @@ class Hub:
         try:
             async for msg in ws:
                 if msg.type == WSMsgType.BINARY:
+                    if not self._may_command(session):
+                        continue        # telemetry-only link
                     await session.send(msg.data)
         finally:
             session.unsubscribe(sub_id)

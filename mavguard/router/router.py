@@ -37,6 +37,10 @@ class RouterConfig:
     # hub with a stale backlog the moment the link returns.
     max_queue: int = 256
     verify_tls: bool = True
+    # What this router can enforce on commands heading for the vehicle. The
+    # hub refuses to relay commands to a router that claims nothing, because
+    # a bare radio feed has no broker behind it to refuse them.
+    capabilities: list = field(default_factory=list)
     extra: dict = field(default_factory=dict)
 
 
@@ -124,6 +128,7 @@ class Router:
                         "agent_id": self._config.agent_id,
                         "source": self._source.describe() if self._source else "",
                         "notes": self._config.notes,
+                        "capabilities": list(self._config.capabilities),
                         **self._config.extra,
                     })
 
@@ -132,8 +137,11 @@ class Router:
                         log.error("Hub refused registration: %s",
                                   reply.get("reason", reply))
                         return False
-                    log.info("Attached to hub as device %r",
-                             reply.get("device_id"))
+                    log.info("Attached to hub as device %r", reply.get("device_id"))
+                    if not reply.get("command_relay"):
+                        log.warning(
+                            "Telemetry-only: this router enforces no authority, "
+                            "so the hub will not relay commands to the vehicle.")
 
                     await self._pump(ws)
                     return True

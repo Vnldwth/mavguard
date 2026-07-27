@@ -435,3 +435,93 @@ class TestRouterEndToEnd:
         # The survivors are the newest.
         newest = [router._queue.get_nowait() for _ in range(4)]
         assert newest == [bytes([6]), bytes([7]), bytes([8]), bytes([9])]
+
+
+class TestAgentCommandGating:
+    """An agent is a pipe to whatever is on the other end. If that end has no
+    broker — a bare radio feed — nothing there can refuse a command, so the
+    hub must not relay one. Shipped ungated once; pinned shut here."""
+
+    @pytest.mark.asyncio
+    async def test_commands_are_not_relayed_without_authority(self, hub_config):
+        hub = Hub(hub_config)
+        await hub.start()
+        try:
+            async with aiohttp.ClientSession() as http:
+                async with http.ws_connect(
+                        f"http://127.0.0.1:{hub_config.port}/agent") as agent:
+                    # No capabilities advertised: telemetry only.
+                    await agent.send_json({"op": "register", "name": "Bare radio"})
+                    reply = await asyncio.wait_for(agent.receive_json(), timeout=5)
+                    assert reply["command_relay"] is False
+
+                    async with http.ws_connect(
+                            f"http://127.0.0.1:{hub_config.port}"
+                            "/device/bare-radio/mavlink") as browser:
+                        payload = struct.pack("<7f", 0, 0, 0, 0, 0, 0, 0) + \
+                            struct.pack("<HBBB", 400, 1, 1, 0)
+                        await browser.send_bytes(build_v2_frame(76, payload))
+                        # Nothing should reach the agent.
+                        with pytest.raises(asyncio.TimeoutError):
+                            await asyncio.wait_for(agent.receive(), timeout=2)
+        finally:
+            await hub.stop()
+
+    @pytest.mark.asyncio
+    async def test_commands_relay_when_authority_is_advertised(self, hub_config):
+        hub = Hub(hub_config)
+        await hub.start()
+        try:
+            async with aiohttp.ClientSession() as http:
+                async with http.ws_connect(
+                        f"http://127.0.0.1:{hub_config.port}/agent") as agent:
+                    await agent.send_json({"op": "register", "name": "Guarded",
+                                           "capabilities": ["authority"]})
+                    reply = await asyncio.wait_for(agent.receive_json(), timeout=5)
+                    assert reply["command_relay"] is True
+
+                    async with http.ws_connect(
+                            f"http://127.0.0.1:{hub_config.port}"
+                            "/device/guarded/mavlink") as browser:
+                        payload = struct.pack("<7f", 1, 0, 0, 0, 0, 0, 0) + \
+                            struct.pack("<HBBB", 400, 1, 1, 0)
+                        await browser.send_bytes(build_v2_frame(76, payload))
+                        msg = await asyncio.wait_for(agent.receive(), timeout=5)
+                        assert msg.type == aiohttp.WSMsgType.BINARY
+
+            # The agent, not the hub, is what gates it — the hub only decides
+            # whether a gate exists at all.
+        finally:
+            await hub.stop()
+
+    @pytest.mark.asyncio
+    async def test_roster_reports_whether_commands_are_relayed(self, hub_config):
+        hub = Hub(hub_config)
+        await hub.start()
+        try:
+            async with aiohttp.ClientSession() as http:
+                async with http.ws_connect(
+                        f"http://127.0.0.1:{hub_config.port}/agent") as agent:
+                    await agent.send_json({"op": "register", "name": "Bare radio"})
+                    await asyncio.wait_for(agent.receive_json(), timeout=5)
+                    roster = hub._roster_message()
+                    entry = next(d for d in roster["devices"]
+                                 if d["id"] == "bare-radio")
+                    assert entry["session"]["command_relay"] is False
+        finally:
+            await hub.stop()
+
+    @pytest.mark.asyncio
+    async def test_dialled_devices_are_unaffected(self, hub_config, unused_tcp_port):
+        """A dialled device has a broker behind it, so commands still flow."""
+        sim = SimulatedFC(port=unused_tcp_port, bind="127.0.0.1")
+        await sim.start()
+        hub = Hub(hub_config)
+        hub._registry.add(name="Bench", host="127.0.0.1", port=unused_tcp_port)
+        await hub.start()
+        try:
+            assert await wait_for(lambda: "bench" in hub._sessions)
+            assert hub._may_command(hub._sessions["bench"]) is True
+        finally:
+            await hub.stop()
+            await sim.stop()
