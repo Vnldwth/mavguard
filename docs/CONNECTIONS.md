@@ -123,6 +123,77 @@ authority it doesn't have, and a hub outage doesn't strand ownership.
 
 ---
 
+## Attaching a vehicle the hub can't reach
+
+Everything above assumes the hub can dial the device. That quietly assumes
+every vehicle has an address the hub can route to — and a field kit doesn't.
+A laptop holding a telemetry radio is on someone else's network, a hotspot,
+or behind NAT. Nothing the hub does will reach it.
+
+`mavguard-router` runs beside the vehicle and connects **outbound**, which is
+the only direction available from an arbitrary network:
+
+```
+   RFD900x / SiK radio            someone else's wifi
+   or USB to the FC                        │
+          │                                │
+   ┌──────▼───────────┐            ┌───────▼────────┐
+   │ mavguard-router  │───────────►│  mavguard-hub  │
+   │ (field laptop)   │  outbound  │                │
+   └──────────────────┘    wss     └────────────────┘
+```
+
+```bash
+pip install 'mavguard[router]'
+
+mavguard-router --hub wss://mavguard.example.net \
+                --name "Field quad" \
+                --source serial:/dev/ttyUSB0@57600
+```
+
+Sources:
+
+| Spec | For |
+|---|---|
+| `serial:/dev/ttyUSB0@57600` | a SiK/RFD900x radio, or USB to the flight controller |
+| `udp:0.0.0.0:14550` (or just `udp`) | a radio or autopilot already emitting UDP |
+| `tcp:host:5760` | SITL, or a `mavlink-router` already running |
+
+The vehicle appears in the roster like any other device, and everything
+downstream is identical — subscribers, telemetry decoding, flight log,
+ownership, role gating. The router is a pipe: it never parses, so MAVLink v2
+signatures survive it.
+
+### What the registration path refuses
+
+- **An agent can't take over a dialled device's entry** by registering a
+  matching name. Otherwise anyone who could reach the hub could repoint
+  "Bench A" at themselves.
+- **A returning kit reclaims its own entry** via `--agent-id` (defaults to
+  hostname + source), rather than accumulating `field-quad-2`,
+  `field-quad-3` every time it reconnects.
+
+### Authentication
+
+`[agents] tokens` in `hub.toml` is a list of shared secrets a router must
+present. **An empty list means any router that can reach the hub may register
+a vehicle** — acceptable on a trusted LAN, not on anything exposed.
+
+```toml
+[agents]
+tokens = ["a-long-random-string"]
+remember = true      # keep the roster entry when the kit disconnects
+```
+
+### While the hub is away
+
+The router keeps reading the vehicle and retries the hub with backoff. Its
+outbound queue drops oldest-first: telemetry is only useful live, so a
+stalled hub must not back up into the vehicle read path, nor flood the hub
+with a stale backlog the moment the link returns.
+
+---
+
 ## Flight logs
 
 One JSONL file per device per UTC day, under
