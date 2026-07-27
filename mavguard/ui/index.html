@@ -781,7 +781,10 @@ async function detectMode() {
   document.querySelector('.logo span').textContent = mode === 'hub' ? 'hub' : 'direct';
 
   if (authConfig.required && !identity) {
-    logEvent('Sign in to connect');
+    // Say so where the devices would be, not only in the event log.
+    hubState = 'blocked';
+    if (mode === 'hub') renderRoster();
+    logEvent('Sign in to see devices and connect');
     return;   // no token, no connection — the broker would deny us anyway
   }
   if (mode === 'hub') connectHub();
@@ -995,16 +998,21 @@ function handleControlMsg(msg) {
 // directly on the aircraft.
 
 let wsHub = null;
+let hubState = 'idle';   // idle|connecting|open|down|blocked
 let roster = [];
 let selectedDevice = null;
 let hubRetry = null;
 
 function connectHub() {
   const {base} = serverOrigin();
+  hubState = 'connecting';
+  renderRoster();
   wsHub = new WebSocket(`${base}/hub`);
 
   wsHub.onopen = () => {
+    hubState = 'open';
     logEvent('Hub connected');
+    renderRoster();
     if (hubRetry) { clearTimeout(hubRetry); hubRetry = null; }
   };
   wsHub.onmessage = e => {
@@ -1021,6 +1029,8 @@ function connectHub() {
     }
   };
   wsHub.onclose = () => {
+    hubState = 'down';
+    renderRoster();
     logEvent('Hub disconnected — retrying', 'denied');
     // The hub going away shouldn't require a page reload.
     if (!hubRetry) hubRetry = setTimeout(() => { hubRetry = null; connectHub(); }, 3000);
@@ -1034,8 +1044,20 @@ function sendHub(op, extra) {
 
 function renderRoster() {
   const el = document.getElementById('device-list');
+
+  // Every reason the list can be empty looks the same to whoever is staring
+  // at it, so say which one it is. A blank panel reads as "broken".
   if (!roster.length) {
-    el.innerHTML = '<div class="empty-note">No devices yet.<br>Add one running mavguard to get started.</div>';
+    const note =
+      hubState === 'blocked'
+        ? 'Sign in to see devices.<br><span style="color:var(--text3)">The hub is only reachable once you have.</span>'
+      : hubState === 'connecting' ? 'Connecting to the hub…'
+      : hubState === 'down'
+        ? 'Cannot reach the hub.<br><span style="color:var(--text3)">Retrying every few seconds.</span>'
+      : hubState === 'open'
+        ? 'No devices yet.<br><span style="color:var(--text3)">Add one running mavguard, or start a mavguard-router beside a vehicle.</span>'
+      : 'Not connected.';
+    el.innerHTML = `<div class="empty-note">${note}</div>`;
     return;
   }
   el.innerHTML = roster.map(d => {
@@ -1043,6 +1065,11 @@ function renderRoster() {
     const v = s.vehicle || {};
     const state = s.state || 'idle';
     const sel = selectedDevice === d.id ? ' selected' : '';
+
+    // A link can be up while the aircraft has gone quiet — a dead radio, a
+    // powered-down vehicle. Saying "connected" then is a roster that lies.
+    // Computed here because everything below reads it.
+    const silent = state === 'connected' && s.telemetry_ok === false;
 
     const chips = [];
     if (silent) {
@@ -1055,9 +1082,6 @@ function renderRoster() {
       if (v.satellites) chips.push(`<span class="chip">${v.satellites} sats</span>`);
     }
 
-    // A link can be up while the aircraft has gone quiet — a dead radio, a
-    // powered-down vehicle. Saying "connected" then is a roster that lies.
-    const silent = state === 'connected' && s.telemetry_ok === false;
     const uptime = silent ? 'no telemetry'
                  : state === 'connected' ? fmtDuration(s.uptime_s)
                  : stateLabel(state);

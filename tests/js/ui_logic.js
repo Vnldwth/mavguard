@@ -74,7 +74,22 @@ global.document = {
   querySelector: sel => sel.includes('logo') ? makeEl('logo-span') : makeEl('q'),
   querySelectorAll: sel => sel.includes('data-mode') ? modeButtons
                           : sel.includes('layer-btn') ? [] : [],
-  createElement: () => makeEl('created'),
+  // esc() escapes by round-tripping through textContent -> innerHTML, so
+  // the stub has to link them or every escaped name renders empty.
+  createElement: () => {
+    const e = makeEl('created');
+    e.classList._o = e;
+    let text = '';
+    Object.defineProperty(e, 'textContent', {
+      get: () => text,
+      set: v => {
+        text = String(v);
+        e.innerHTML = text.replace(/&/g, '&amp;').replace(/</g, '&lt;')
+                          .replace(/>/g, '&gt;');
+      },
+    });
+    return e;
+  },
   body: {appendChild() {}, removeChild() {}},
   addEventListener() {},
   activeElement: null,
@@ -128,6 +143,9 @@ const UI = new Function(body + `
     get connected(){return connected}, set connected(v){connected=v},
     get ownershipState(){return ownershipState}, set ownershipState(v){ownershipState=v},
     get appMode(){return appMode}, set appMode(v){appMode=v},
+    get hubState(){return hubState}, set hubState(v){hubState=v},
+    get roster(){return roster}, set roster(v){roster=v},
+    renderRoster,
     get authConfig(){return authConfig}, set authConfig(v){authConfig=v},
     get identity(){return identity}, set identity(v){identity=v},
     get state(){return state},
@@ -295,6 +313,53 @@ UI.state.alt_agl = 0;
 UI.updateDeck();
 ok('on the ground and armed: takeoff offered',
    document.getElementById('btn-takeoff').disabled === false);
+
+// 12. An empty device list must always say why.
+//     Every reason looked identical: a blank panel, which reads as broken.
+const listHtml = () => document.getElementById('device-list').innerHTML;
+
+UI.hubState = 'blocked'; UI.roster = [];
+UI.renderRoster();
+ok('empty roster explains a missing sign-in', /sign in/i.test(listHtml()), listHtml().slice(0, 90));
+
+UI.hubState = 'connecting';
+UI.renderRoster();
+ok('empty roster explains it is still connecting',
+   /connecting/i.test(listHtml()), listHtml().slice(0, 90));
+
+UI.hubState = 'down';
+UI.renderRoster();
+ok('empty roster explains an unreachable hub',
+   /cannot reach/i.test(listHtml()), listHtml().slice(0, 90));
+
+UI.hubState = 'open';
+UI.renderRoster();
+ok('empty roster explains there are genuinely no devices',
+   /no devices/i.test(listHtml()), listHtml().slice(0, 90));
+
+ok('every empty state says something', (() => {
+  for (const s of ['idle', 'blocked', 'connecting', 'down', 'open']) {
+    UI.hubState = s; UI.roster = []; UI.renderRoster();
+    if (!listHtml() || listHtml().length < 20) return false;
+  }
+  return true;
+})());
+
+// And a populated roster still renders devices.
+UI.hubState = 'open';
+UI.roster = [{id: 'bench-a', name: 'Bench A', host: '10.0.0.5', port: 5760,
+              attach: 'dial', enabled: true,
+              session: {state: 'connected', uptime_s: 30, subscribers: 0,
+                        telemetry_ok: true, vehicle: {armed: false, mode: 'LOITER'}}}];
+UI.renderRoster();
+ok('devices render when present', /Bench A/.test(listHtml()), listHtml().slice(0, 90));
+
+// A connected link with a silent vehicle must not read as healthy.
+UI.roster[0].session.telemetry_ok = false;
+UI.roster[0].session.vehicle_silent_s = 12;
+UI.renderRoster();
+ok('a silent vehicle is called out', /no telemetry|silent/i.test(listHtml()),
+   listHtml().slice(0, 200));
 
 console.log(JSON.stringify(out));
 // The page sets a session-expiry interval that would keep node alive.
