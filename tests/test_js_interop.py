@@ -1,0 +1,50 @@
+"""Cross-language check: the browser's frame building against the simulator.
+
+The Python tests and the JavaScript can each be internally consistent and
+still disagree on the wire — a CRC_EXTRA typo or a field offset off by two
+produces frames the other side silently discards. Nothing on either side
+alone would catch that, so this drives the *actual* builders out of
+index.html against the *actual* simulator over a real socket.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from mavguard.sim.fake_fc import SimulatedFC
+
+CLIENT = Path(__file__).parent / "js" / "mission_client.js"
+
+pytestmark = pytest.mark.skipif(
+    shutil.which("node") is None, reason="node is required for interop tests")
+
+
+@pytest.mark.asyncio
+async def test_browser_mission_round_trips_through_the_simulator(unused_tcp_port):
+    """Upload a 4-item plan with the UI's own encoder, download it back, and
+    require every field to survive."""
+    sim = SimulatedFC(port=unused_tcp_port, bind="127.0.0.1")
+    await sim.start()
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "node", str(CLIENT), str(unused_tcp_port),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=40)
+    finally:
+        await sim.stop()
+
+    assert stdout, f"no output from the JS client; stderr: {stderr.decode()[:800]}"
+    result = json.loads(stdout.decode().strip().splitlines()[-1])
+
+    assert "error" not in result, f"{result} / stderr: {stderr.decode()[:800]}"
+    assert result["uploaded"] == 4
+    assert result["downloaded"] == 4
+    assert result["match"] is True, "a field changed in transit"
+    assert len(sim._mission) == 4
+    assert [i["command"] for i in sim._mission] == [22, 16, 16, 21]

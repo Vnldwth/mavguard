@@ -168,6 +168,22 @@ html,body{height:100%;font-family:var(--font);background:var(--bg);color:var(--t
 .ack-line.denied{color:var(--red);border-color:var(--red-dim)}
 .ack-line.pending{color:var(--amber)}
 
+/* Mission + parameters */
+.mission-actions{display:flex;gap:5px;margin-bottom:7px;flex-wrap:wrap}
+.mission-actions .mini-btn{margin-left:0}
+.mission-list{display:flex;flex-direction:column;gap:3px;max-height:170px;overflow-y:auto;margin-bottom:7px}
+.wp-row{display:flex;align-items:center;gap:5px;background:var(--surface2);border:1px solid var(--border);border-radius:4px;padding:4px 6px}
+.wp-seq{font-family:var(--mono);font-size:10px;color:var(--text3);min-width:16px}
+.wp-cmd{flex:1;font-family:var(--mono);font-size:10px;padding:2px 4px;background:var(--bg);border:1px solid var(--border);border-radius:3px;color:var(--text)}
+.wp-alt{width:52px;font-family:var(--mono);font-size:10px;padding:2px 4px;background:var(--bg);border:1px solid var(--border);border-radius:3px;color:var(--text);font-variant-numeric:tabular-nums}
+.param-search{flex:1;min-width:90px;font-family:var(--mono);font-size:11px;padding:3px 7px;background:var(--bg);border:1px solid var(--border);border-radius:3px;color:var(--text)}
+.param-search:focus{outline:none;border-color:var(--accent)}
+.param-list{display:flex;flex-direction:column;gap:2px;max-height:200px;overflow-y:auto;margin-bottom:7px}
+.param-row{display:flex;align-items:center;gap:6px;padding:2px 6px;background:var(--surface2);border:1px solid var(--border);border-radius:3px}
+.param-name{flex:1;font-family:var(--mono);font-size:10px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text2)}
+.param-val{width:80px;font-family:var(--mono);font-size:10px;padding:2px 4px;background:var(--bg);border:1px solid var(--border);border-radius:3px;color:var(--text);font-variant-numeric:tabular-nums}
+.map-canvas.adding{cursor:crosshair}
+
 /* Identity */
 .ident{display:flex;align-items:center;gap:8px;background:var(--surface2);border:1px solid var(--border);border-radius:5px;padding:7px 9px}
 .ident-name{font-size:12px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -383,6 +399,30 @@ html,body{height:100%;font-family:var(--font);background:var(--bg);color:var(--t
 
     <div class="panel-title">Clients</div>
     <div class="client-list" id="client-list"></div>
+
+    <div class="panel-title">
+      Mission
+      <span class="mini-btn" id="mission-count" style="cursor:default">empty</span>
+    </div>
+    <div class="mission-actions">
+      <button class="mini-btn" onclick="downloadMission()">Download</button>
+      <button class="mini-btn" onclick="uploadMission()">Upload</button>
+      <button class="mini-btn" onclick="clearMission()">Clear</button>
+      <button class="mini-btn" id="btn-wp-mode" onclick="toggleWaypointMode()">Add on map</button>
+    </div>
+    <div class="mission-list" id="mission-list"></div>
+    <div class="ack-line" id="mission-status">&nbsp;</div>
+
+    <div class="panel-title">
+      Parameters
+      <span class="mini-btn" id="param-status" style="cursor:default">—</span>
+    </div>
+    <div class="mission-actions">
+      <button class="mini-btn" onclick="fetchParams()">Load</button>
+      <input class="param-search" id="param-search" placeholder="search…"
+             oninput="paramFilter=this.value.toLowerCase();renderParams()">
+    </div>
+    <div class="param-list" id="param-list"></div>
 
     <div class="panel-title">Events</div>
     <div class="event-log" id="event-log"></div>
@@ -1256,6 +1296,262 @@ function cmdName(c) {
           300:'MISSION START', 400:'ARM/DISARM'}[c] || `CMD ${c}`;
 }
 
+// --- Mission protocol ---
+//
+// Upload is a handshake the *vehicle* drives: we announce a count, it asks
+// for each item in turn, we answer, it acks. Download is the mirror image.
+// Both are stateful, so a dropped frame has to time out and retry rather
+// than leave the plan half-written.
+
+let mission = [];              // what we have locally
+let missionXfer = null;        // {dir, items, next, timer, tries}
+const MISSION_TIMEOUT_MS = 2500;
+const MISSION_RETRIES = 3;
+
+function missionStatus(text, cls) {
+  const el = document.getElementById('mission-status');
+  el.className = 'ack-line ' + (cls || '');
+  el.textContent = text;
+}
+
+function sendMissionCount(n) {
+  const b = new ArrayBuffer(5), dv = new DataView(b);
+  dv.setUint16(0, n, true);
+  dv.setUint8(2, TARGET_SYSTEM); dv.setUint8(3, TARGET_COMPONENT);
+  dv.setUint8(4, 0);
+  sendFrame(MISSION_COUNT, new Uint8Array(b));
+}
+
+function sendMissionRequestInt(seq) {
+  const b = new ArrayBuffer(5), dv = new DataView(b);
+  dv.setUint16(0, seq, true);
+  dv.setUint8(2, TARGET_SYSTEM); dv.setUint8(3, TARGET_COMPONENT);
+  dv.setUint8(4, 0);
+  sendFrame(MISSION_REQUEST_INT, new Uint8Array(b));
+}
+
+function sendMissionItemInt(seq) {
+  const it = mission[seq];
+  const b = new ArrayBuffer(37), dv = new DataView(b);
+  dv.setFloat32(0, it.p1 || 0, true);
+  dv.setFloat32(4, it.p2 || 0, true);
+  dv.setFloat32(8, it.p3 || 0, true);
+  dv.setFloat32(12, it.p4 || 0, true);
+  dv.setInt32(16, Math.round(it.lat * 1e7), true);
+  dv.setInt32(20, Math.round(it.lon * 1e7), true);
+  dv.setFloat32(24, it.alt, true);
+  dv.setUint16(28, seq, true);
+  dv.setUint16(30, it.command, true);
+  dv.setUint8(32, TARGET_SYSTEM); dv.setUint8(33, TARGET_COMPONENT);
+  dv.setUint8(34, 3);                       // MAV_FRAME_GLOBAL_RELATIVE_ALT_INT
+  dv.setUint8(35, seq === 0 ? 1 : 0);       // current
+  dv.setUint8(36, 1);                       // autocontinue
+  sendFrame(MISSION_ITEM_INT, new Uint8Array(b));
+}
+
+function missionArm(expect) {
+  clearTimeout(missionXfer?.timer);
+  missionXfer.timer = setTimeout(() => {
+    if (!missionXfer) return;
+    if (++missionXfer.tries > MISSION_RETRIES) {
+      missionStatus(`Mission ${missionXfer.dir} timed out at item ${missionXfer.next}`, 'denied');
+      missionXfer = null;
+      return;
+    }
+    missionStatus(`Retrying ${missionXfer.dir} at item ${missionXfer.next}…`, 'pending');
+    expect();
+  }, MISSION_TIMEOUT_MS);
+}
+
+function uploadMission() {
+  if (!iOwnVehicle()) return;
+  if (!mission.length) { clearMission(); return; }
+  missionXfer = {dir: 'upload', next: 0, tries: 0, timer: null};
+  missionStatus(`Uploading ${mission.length} item(s)…`, 'pending');
+  sendMissionCount(mission.length);
+  missionArm(() => sendMissionCount(mission.length));
+}
+
+function downloadMission() {
+  if (!connected) return;
+  missionXfer = {dir: 'download', items: [], count: 0, next: 0, tries: 0, timer: null};
+  missionStatus('Downloading…', 'pending');
+  sendFrame(MISSION_REQUEST_LIST,
+            new Uint8Array([TARGET_SYSTEM, TARGET_COMPONENT, 0]));
+  missionArm(() => sendFrame(MISSION_REQUEST_LIST,
+                             new Uint8Array([TARGET_SYSTEM, TARGET_COMPONENT, 0])));
+}
+
+function clearMission() {
+  if (!iOwnVehicle()) return;
+  mission = [];
+  renderMission();
+  missionStatus('Clearing…', 'pending');
+  sendMissionCount(0);
+}
+
+function onMissionRequestInt(seq) {
+  if (!missionXfer || missionXfer.dir !== 'upload') return;
+  if (seq >= mission.length) return;
+  missionXfer.next = seq;
+  missionXfer.tries = 0;
+  sendMissionItemInt(seq);
+  missionArm(() => sendMissionItemInt(seq));
+}
+
+function onMissionCount(count) {
+  if (!missionXfer || missionXfer.dir !== 'download') return;
+  missionXfer.count = count;
+  missionXfer.tries = 0;
+  if (count === 0) {
+    clearTimeout(missionXfer.timer);
+    missionXfer = null;
+    mission = [];
+    renderMission();
+    missionStatus('Vehicle has no mission', 'ok');
+    return;
+  }
+  sendMissionRequestInt(0);
+  missionArm(() => sendMissionRequestInt(0));
+}
+
+function onMissionItemInt(dv) {
+  if (!missionXfer || missionXfer.dir !== 'download') return;
+  const seq = dv.getUint16(28, true);
+  if (seq !== missionXfer.next) return;   // ignore duplicates / out of order
+
+  missionXfer.items[seq] = {
+    p1: dv.getFloat32(0, true), p2: dv.getFloat32(4, true),
+    p3: dv.getFloat32(8, true), p4: dv.getFloat32(12, true),
+    lat: dv.getInt32(16, true) / 1e7,
+    lon: dv.getInt32(20, true) / 1e7,
+    alt: dv.getFloat32(24, true),
+    command: dv.getUint16(30, true),
+  };
+  missionXfer.next++;
+  missionXfer.tries = 0;
+
+  if (missionXfer.next < missionXfer.count) {
+    sendMissionRequestInt(missionXfer.next);
+    missionArm(() => sendMissionRequestInt(missionXfer.next));
+  } else {
+    clearTimeout(missionXfer.timer);
+    mission = missionXfer.items;
+    missionXfer = null;
+    renderMission();
+    missionStatus(`Downloaded ${mission.length} item(s)`, 'ok');
+    drawMap();
+  }
+}
+
+function onMissionAck(result) {
+  if (!missionXfer) return;
+  clearTimeout(missionXfer.timer);
+  const dir = missionXfer.dir;
+  missionXfer = null;
+  if (result === 0) {
+    missionStatus(dir === 'upload' ? `Uploaded ${mission.length} item(s)` : 'Mission cleared', 'ok');
+  } else {
+    missionStatus(`Mission ${dir} rejected (code ${result})`, 'denied');
+  }
+}
+
+// --- Mission editing ---
+
+const MISSION_CMD_NAMES = {16:'WAYPOINT', 17:'LOITER', 20:'RTL', 21:'LAND', 22:'TAKEOFF'};
+
+function renderMission() {
+  const el = document.getElementById('mission-list');
+  document.getElementById('mission-count').textContent =
+    mission.length ? `${mission.length} item${mission.length === 1 ? '' : 's'}` : 'empty';
+  if (!mission.length) {
+    el.innerHTML = '<div class="empty-note">No waypoints.<br>Click the map to add one.</div>';
+    return;
+  }
+  el.innerHTML = mission.map((it, i) => `<div class="wp-row">
+      <span class="wp-seq">${i}</span>
+      <select class="wp-cmd" onchange="mission[${i}].command=+this.value;renderMission();drawMap()">
+        ${Object.entries(MISSION_CMD_NAMES).map(([c, n]) =>
+          `<option value="${c}"${+c === it.command ? ' selected' : ''}>${n}</option>`).join('')}
+      </select>
+      <input class="wp-alt" type="number" value="${Math.round(it.alt)}"
+             onchange="mission[${i}].alt=+this.value;drawMap()" title="altitude (m)">
+      <button class="mini-btn" onclick="mission.splice(${i},1);renderMission();drawMap()">×</button>
+    </div>`).join('');
+}
+
+function addWaypoint(lat, lon) {
+  mission.push({lat, lon, alt: 30, command: CMD_NAV_WAYPOINT,
+                p1: 0, p2: 0, p3: 0, p4: 0});
+  renderMission();
+  drawMap();
+}
+
+// --- Parameters ---
+//
+// The full list arrives as a burst of PARAM_VALUE messages — the sustained
+// stream that most reliably shakes out a proxy dropping frames.
+
+let params = new Map();
+let paramExpect = 0;
+let paramFilter = '';
+
+function fetchParams() {
+  if (!connected) return;
+  params.clear();
+  paramExpect = 0;
+  document.getElementById('param-status').textContent = 'Loading…';
+  sendFrame(PARAM_REQUEST_LIST, new Uint8Array([TARGET_SYSTEM, TARGET_COMPONENT]));
+}
+
+function onParamValue(dv, payload) {
+  const value = dv.getFloat32(0, true);
+  const count = dv.getUint16(4, true);
+  const index = dv.getUint16(6, true);
+  const raw = new Uint8Array(payload.buffer, payload.byteOffset + 8,
+                             Math.min(16, payload.length - 8));
+  const name = new TextDecoder().decode(raw).replace(/\0.*$/, '');
+  if (!name) return;
+  params.set(name, {value, index});
+  paramExpect = count;
+  renderParams();
+}
+
+function setParam(name, value) {
+  if (!iOwnVehicle()) { logEvent('Claim control to change parameters', 'denied'); return; }
+  const b = new ArrayBuffer(23), dv = new DataView(b);
+  dv.setFloat32(0, value, true);
+  dv.setUint8(4, TARGET_SYSTEM); dv.setUint8(5, TARGET_COMPONENT);
+  const enc = new TextEncoder().encode(name).slice(0, 16);
+  new Uint8Array(b, 6, 16).set(enc);
+  dv.setUint8(22, 9);          // MAV_PARAM_TYPE_REAL32
+  sendFrame(PARAM_SET, new Uint8Array(b));
+  logEvent(`PARAM_SET ${name} = ${value}`);
+}
+
+function renderParams() {
+  const el = document.getElementById('param-list');
+  const status = document.getElementById('param-status');
+  status.textContent = paramExpect
+    ? `${params.size}/${paramExpect}` : `${params.size}`;
+
+  const rows = [...params.entries()]
+    .filter(([n]) => !paramFilter || n.toLowerCase().includes(paramFilter))
+    .sort((a, b) => a[0].localeCompare(b[0]))
+    .slice(0, 200);
+
+  if (!rows.length) {
+    el.innerHTML = '<div class="empty-note">' +
+      (params.size ? 'No parameters match.' : 'Load parameters to view them.') + '</div>';
+    return;
+  }
+  el.innerHTML = rows.map(([name, p]) => `<div class="param-row">
+      <span class="param-name" title="${esc(name)}">${esc(name)}</span>
+      <input class="param-val" type="number" step="any" value="${p.value}"
+             onchange="setParam('${esc(name)}', parseFloat(this.value))">
+    </div>`).join('');
+}
+
 // --- Simulator ---
 
 let simState = {available:false, running:false, armed:false, controllable:false};
@@ -1445,6 +1741,21 @@ function processMsg(msgId, buf, payloadStart, payloadLen, frameStart) {
     const batt = dv.getInt8(30);
     if (batt >= 0) state.battery = batt;
   }
+  else if (msgId === MISSION_COUNT && payloadLen >= 2) {
+    onMissionCount(dv.getUint16(0, true));
+  }
+  else if (msgId === MISSION_REQUEST_INT && payloadLen >= 2) {
+    onMissionRequestInt(dv.getUint16(0, true));
+  }
+  else if (msgId === MISSION_ITEM_INT && payloadLen >= 37) {
+    onMissionItemInt(dv);
+  }
+  else if (msgId === MISSION_ACK && payloadLen >= 3) {
+    onMissionAck(dv.getUint8(2));
+  }
+  else if (msgId === PARAM_VALUE && payloadLen >= 25) {
+    onParamValue(dv, buf.subarray(payloadStart, payloadStart + payloadLen));
+  }
   else if (msgId === COMMAND_ACK && payloadLen >= 3) {
     onCommandAck(dv.getUint16(0, true), dv.getUint8(2));
   }
@@ -1514,15 +1825,20 @@ function drawMap() {
   mapCtx.fillStyle = '#0d1117';
   mapCtx.fillRect(0, 0, w, h);
 
+  // Centre on the vehicle, or on the plan when there's no fix yet — you
+  // should still be able to lay out waypoints on the bench.
   if (state.lat === 0 && state.lon === 0) {
-    mapCtx.fillStyle = '#64748b';
-    mapCtx.font = '14px -apple-system, sans-serif';
-    mapCtx.textAlign = 'center';
-    mapCtx.fillText('Waiting for GPS fix...', w/2, h/2);
-    return;
+    if (!mission.length) {
+      mapCtx.fillStyle = '#64748b';
+      mapCtx.font = '14px -apple-system, sans-serif';
+      mapCtx.textAlign = 'center';
+      mapCtx.fillText('Waiting for GPS fix...', w/2, h/2);
+      return;
+    }
+    mapCenter = {lat: mission[0].lat, lon: mission[0].lon};
+  } else {
+    mapCenter = {lat: state.lat, lon: state.lon};
   }
-
-  mapCenter = {lat: state.lat, lon: state.lon};
   const scale = 156543.03392 * Math.cos(mapCenter.lat * Math.PI / 180) / Math.pow(2, mapZoom);
   const mPerPx = scale;
 
@@ -1543,6 +1859,44 @@ function drawMap() {
     return {x: w/2 + dx, y: h/2 + dy};
   }
 
+  // Clicking the map has to become a coordinate, so keep the inverse around.
+  mapProjection = {
+    invert(px, py) {
+      const lat = mapCenter.lat - (py - h/2) * mPerPx / 110540;
+      const lon = mapCenter.lon + (px - w/2) * mPerPx /
+                  (111320 * Math.cos(mapCenter.lat * Math.PI / 180));
+      return {lat, lon};
+    }
+  };
+
+  // Mission path, drawn under the vehicle so the aircraft stays readable.
+  if (mission.length) {
+    mapCtx.strokeStyle = 'rgba(168, 85, 247, 0.75)';
+    mapCtx.lineWidth = 1.5;
+    mapCtx.setLineDash([5, 4]);
+    mapCtx.beginPath();
+    mission.forEach((it, i) => {
+      const q = toScreen(it.lat, it.lon);
+      i === 0 ? mapCtx.moveTo(q.x, q.y) : mapCtx.lineTo(q.x, q.y);
+    });
+    mapCtx.stroke();
+    mapCtx.setLineDash([]);
+
+    mission.forEach((it, i) => {
+      const q = toScreen(it.lat, it.lon);
+      mapCtx.fillStyle = '#a855f7';
+      mapCtx.beginPath();
+      mapCtx.arc(q.x, q.y, 7, 0, Math.PI * 2);
+      mapCtx.fill();
+      mapCtx.fillStyle = '#fff';
+      mapCtx.font = 'bold 9px -apple-system, sans-serif';
+      mapCtx.textAlign = 'center';
+      mapCtx.textBaseline = 'middle';
+      mapCtx.fillText(String(i), q.x, q.y);
+    });
+    mapCtx.textBaseline = 'alphabetic';
+  }
+
   // Trail
   if (trail.length > 1) {
     mapCtx.strokeStyle = 'rgba(59, 130, 246, 0.5)';
@@ -1557,7 +1911,11 @@ function drawMap() {
     mapCtx.stroke();
   }
 
-  // Drone icon
+  // Drone icon — only once the vehicle actually has a position.
+  if (state.lat === 0 && state.lon === 0) {
+    document.getElementById('map-info').textContent = 'No GPS fix — planning only';
+    return;
+  }
   const dp = toScreen(state.lat, state.lon);
   mapCtx.save();
   mapCtx.translate(dp.x, dp.y);
@@ -1604,6 +1962,28 @@ function drawMap() {
 
   document.getElementById('map-info').textContent = `${state.lat.toFixed(6)}, ${state.lon.toFixed(6)} | ${state.alt_agl.toFixed(0)}m AGL | ${state.heading.toFixed(0)}°`;
 }
+
+// --- Map waypoint editing ---
+
+let addingWaypoints = false;
+let mapProjection = null;   // set by drawMap so clicks can be inverted
+
+function toggleWaypointMode() {
+  addingWaypoints = !addingWaypoints;
+  const btn = document.getElementById('btn-wp-mode');
+  btn.textContent = addingWaypoints ? 'Done adding' : 'Add on map';
+  btn.style.borderColor = addingWaypoints ? 'var(--accent)' : '';
+  btn.style.color = addingWaypoints ? 'var(--accent)' : '';
+  mapCanvas.classList.toggle('adding', addingWaypoints);
+}
+
+mapCanvas.addEventListener('click', e => {
+  if (!addingWaypoints || !mapProjection) return;
+  const rect = mapCanvas.getBoundingClientRect();
+  const {lat, lon} = mapProjection.invert(e.clientX - rect.left,
+                                          e.clientY - rect.top);
+  addWaypoint(lat, lon);
+});
 
 // Map zoom
 mapCanvas.addEventListener('wheel', e => {
