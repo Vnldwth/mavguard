@@ -612,13 +612,18 @@ function toggleConnection() {
 
 function connect(host, port, prefix) {
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  // Name ourselves up front so the MAVLink stream and the control channel
+  // refer to the same client. Otherwise the role we authenticate carries no
+  // authority over the commands we send.
+  const who = (document.getElementById('in-name').value || 'WebUI');
+  myClientId = `webui-${who.toLowerCase().replace(/\s+/g,'-')}-${Date.now()%100000}`;
   // An empty port means "the protocol default" — appending a bare colon
   // would produce a malformed URL.
   const origin = port ? `${proto}://${host}:${port}` : `${proto}://${host}`;
   // Hub mode routes through /device/<id>; direct mode talks to the root.
   const base = origin + (prefix || '');
 
-  wsMav = new WebSocket(`${base}/mavlink`);
+  wsMav = new WebSocket(`${base}/mavlink?client_id=${encodeURIComponent(myClientId)}`);
   wsMav.binaryType = 'arraybuffer';
   wsMav.onopen = () => { setDot('mav', true); logEvent('MAVLink connected'); };
   wsMav.onclose = () => { setDot('mav', false); logEvent('MAVLink disconnected'); };
@@ -633,7 +638,6 @@ function connect(host, port, prefix) {
     document.getElementById('btn-connect').classList.add('danger');
     enableButtons(true);
     const name = document.getElementById('in-name').value || 'WebUI';
-    myClientId = `webui-${name.toLowerCase().replace(/\s+/g,'-')}-${Date.now()%10000}`;
     const ident = {op:'identify', client_id: myClientId, name};
     // The vehicle's broker verifies this signature itself — the hub relays it
     // untouched and cannot vouch for a role on our behalf.

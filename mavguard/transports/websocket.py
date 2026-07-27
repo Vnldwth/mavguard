@@ -93,7 +93,20 @@ class WebSocketClientTransport(ClientTransport):
 
         self._counter += 1
         peer = request.remote or "unknown"
-        client_id = f"ws-{peer}:{self._counter}"
+
+        # A client may name itself, so that the identity it authenticates on
+        # the control channel refers to *this* stream. Without that link the
+        # authenticated role attaches to nothing, ownership is recorded
+        # against an id that never sends a command, and every command from a
+        # legitimate pilot is judged by the default role.
+        requested = (request.query.get("client_id") or "").strip()
+        if requested and requested not in self._clients and len(requested) <= 128:
+            client_id = requested
+        else:
+            if requested:
+                log.warning("Rejecting client_id %r (in use or invalid) for %s",
+                            requested, peer)
+            client_id = f"ws-{peer}:{self._counter}"
         self._clients[client_id] = ws
         log.info("WebSocket client connected: %s", client_id)
 
