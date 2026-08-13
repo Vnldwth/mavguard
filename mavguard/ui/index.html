@@ -255,10 +255,10 @@ html,body{height:100%;font-family:var(--font);background:var(--bg);color:var(--t
 </style>
 </head>
 <body>
-<div class="auth-gate" id="auth-gate" hidden>
+<div class="auth-gate" id="auth-gate">
   <div class="gate-title">MAVGUARD<span>hub</span></div>
-  <div class="gate-msg" id="gate-msg">Sign in to continue</div>
-  <button class="ctrl-btn primary" id="gate-btn" onclick="beginLogin()">Sign in</button>
+  <div class="gate-msg" id="gate-msg">Connecting...</div>
+  <button class="ctrl-btn primary" id="gate-btn" onclick="beginLogin()" hidden>Sign in</button>
   <div id="gate-error" style="font-size:12px;color:var(--red);margin-top:8px;max-width:380px;text-align:center"></div>
 </div>
 <div class="app">
@@ -739,7 +739,15 @@ function identityFromTokens(tokens, fallbackRefresh) {
 function showGateError(msg) {
   const el = document.getElementById('gate-error');
   if (el) el.textContent = msg;
+  const m = document.getElementById('gate-msg');
+  if (m) m.textContent = 'Sign-in failed';
+  document.getElementById('gate-btn').hidden = false;
   logEvent(msg, 'denied');
+}
+
+function setGateStatus(msg) {
+  const m = document.getElementById('gate-msg');
+  if (m) m.textContent = msg;
 }
 
 async function beginLogin() {
@@ -794,17 +802,18 @@ async function completeLoginIfReturning() {
   const code = params.get('code');
   if (!code) return false;
 
+  setGateStatus('Completing sign-in...');
   const pending = JSON.parse(sessionStorage.getItem(PKCE_KEY) || 'null');
   sessionStorage.removeItem(PKCE_KEY);
   history.replaceState({}, '', location.origin + (pending?.from || '/'));
 
   if (!pending) { showGateError('Login state missing — try again'); return false; }
-  // Guards against an authorization response being replayed at this tab.
   if (params.get('state') !== pending.state) {
     showGateError('Login state mismatch — try again');
     return false;
   }
 
+  setGateStatus('Exchanging token...');
   const discovery = await fetchDiscovery();
   if (!discovery) return false;
 
@@ -820,7 +829,10 @@ async function completeLoginIfReturning() {
         code_verifier: pending.verifier,
       }),
     });
-    if (!r.ok) throw new Error(`token endpoint returned ${r.status}`);
+    if (!r.ok) {
+      const body = await r.text().catch(() => '');
+      throw new Error(`token endpoint ${r.status}: ${body.slice(0, 200)}`);
+    }
     const tokens = await r.json();
     identity = identityFromTokens(tokens, '');
     saveIdentity(identity);
@@ -992,6 +1004,8 @@ function renderIdentity() {
 
   if (!identity) {
     gate.hidden = false;
+    document.getElementById('gate-msg').textContent = 'Sign in to continue';
+    document.getElementById('gate-btn').hidden = false;
     el.innerHTML = `<button class="ctrl-btn primary" onclick="beginLogin()">Sign in</button>`;
     return;
   }
@@ -2616,7 +2630,7 @@ setTileLayer(tileLayer);
 
 // Decide whether we're talking to a hub or a single broker, then wire up
 // accordingly. Everything else keys off that.
-detectMode();
+detectMode().catch(e => showGateError('Init failed: ' + e.message));
 </script>
 </body>
 </html>

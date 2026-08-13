@@ -260,7 +260,9 @@ class Hub:
         index = UI_DIR / "index.html"
         if not index.is_file():
             return web.Response(text="UI not found", status=404)
-        return web.FileResponse(index)
+        resp = web.FileResponse(index)
+        resp.headers["Cache-Control"] = "no-store"
+        return resp
 
     async def _serve_flights(self, request: web.Request) -> web.StreamResponse:
         page = UI_DIR / "flights.html"
