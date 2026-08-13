@@ -257,8 +257,9 @@ html,body{height:100%;font-family:var(--font);background:var(--bg);color:var(--t
 <body>
 <div class="auth-gate" id="auth-gate" hidden>
   <div class="gate-title">MAVGUARD<span>hub</span></div>
-  <div class="gate-msg">Sign in to continue</div>
-  <button class="ctrl-btn primary" onclick="beginLogin()">Sign in</button>
+  <div class="gate-msg" id="gate-msg">Sign in to continue</div>
+  <button class="ctrl-btn primary" id="gate-btn" onclick="beginLogin()">Sign in</button>
+  <div id="gate-error" style="font-size:12px;color:var(--red);margin-top:8px;max-width:380px;text-align:center"></div>
 </div>
 <div class="app">
   <header class="header">
@@ -735,9 +736,15 @@ function identityFromTokens(tokens, fallbackRefresh) {
   };
 }
 
+function showGateError(msg) {
+  const el = document.getElementById('gate-error');
+  if (el) el.textContent = msg;
+  logEvent(msg, 'denied');
+}
+
 async function beginLogin() {
   if (!authConfig.issuer || !authConfig.client_id) {
-    logEvent('Login unavailable: broker sent no issuer', 'denied');
+    showGateError('Login unavailable: no identity provider configured');
     return;
   }
   const verifier = randomVerifier();
@@ -770,7 +777,7 @@ async function fetchDiscovery() {
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
     return await r.json();
   } catch (e) {
-    logEvent(`Identity provider unreachable: ${e.message}`, 'denied');
+    showGateError(`Identity provider unreachable: ${e.message}`);
     return null;
   }
 }
@@ -784,10 +791,10 @@ async function completeLoginIfReturning() {
   sessionStorage.removeItem(PKCE_KEY);
   history.replaceState({}, '', location.origin + (pending?.from || '/'));
 
-  if (!pending) { logEvent('Login state missing — start again', 'denied'); return false; }
+  if (!pending) { showGateError('Login state missing — try again'); return false; }
   // Guards against an authorization response being replayed at this tab.
   if (params.get('state') !== pending.state) {
-    logEvent('Login state mismatch — ignoring response', 'denied');
+    showGateError('Login state mismatch — try again');
     return false;
   }
 
@@ -821,7 +828,7 @@ async function completeLoginIfReturning() {
     logEvent(`Signed in as ${identity.name}`, 'claim');
     return true;
   } catch (e) {
-    logEvent(`Sign-in failed: ${e.message}`, 'denied');
+    showGateError(`Sign-in failed: ${e.message}`);
     return false;
   }
 }
