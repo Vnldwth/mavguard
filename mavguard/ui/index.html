@@ -239,6 +239,12 @@ html,body{height:100%;font-family:var(--font);background:var(--bg);color:var(--t
 .sim-row .ctrl-btn{flex:1;padding:8px}
 .sim-note{font-size:10px;color:var(--text3);line-height:1.4;margin-top:8px}
 
+.auth-gate{position:fixed;inset:0;z-index:200;background:var(--bg);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px}
+.auth-gate .gate-title{font-size:22px;font-weight:700;letter-spacing:1px;color:var(--text)}
+.auth-gate .gate-title span{font-weight:400;font-size:14px;color:var(--text3);margin-left:6px}
+.auth-gate .gate-msg{font-size:13px;color:var(--text3)}
+.auth-gate .ctrl-btn{padding:10px 32px;font-size:14px}
+
 /* Responsive */
 @media(max-width:900px){
   .app{grid-template-columns:1fr;grid-template-rows:48px 300px 1fr auto}
@@ -249,6 +255,11 @@ html,body{height:100%;font-family:var(--font);background:var(--bg);color:var(--t
 </style>
 </head>
 <body>
+<div class="auth-gate" id="auth-gate" hidden>
+  <div class="gate-title">MAVGUARD<span>hub</span></div>
+  <div class="gate-msg">Sign in to continue</div>
+  <button class="ctrl-btn primary" onclick="beginLogin()">Sign in</button>
+</div>
 <div class="app">
   <header class="header">
     <div class="logo">MAVGUARD<span>web ui</span></div>
@@ -961,13 +972,16 @@ function logout() {
 
 function renderIdentity() {
   const el = document.getElementById('identity');
-  if (!authConfig.required) { el.hidden = true; return; }
+  const gate = document.getElementById('auth-gate');
+  if (!authConfig.required) { el.hidden = true; gate.hidden = true; return; }
   el.hidden = false;
 
   if (!identity) {
+    gate.hidden = false;
     el.innerHTML = `<button class="ctrl-btn primary" onclick="beginLogin()">Sign in</button>`;
     return;
   }
+  gate.hidden = true;
   const mins = Math.max(0, Math.round((identity.expires_at - Date.now() / 1000) / 60));
   el.innerHTML = `<div class="ident">
       <span class="ident-name">${esc(identity.name)}</span>
