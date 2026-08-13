@@ -1,0 +1,846 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mavguard — Flight Review</title>
+<style>
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
+:root{
+  --bg:#0a0e17;--surface:#111827;--surface2:#1a2332;--border:#1e293b;
+  --text:#e2e8f0;--text2:#94a3b8;--text3:#64748b;
+  --accent:#3b82f6;--accent-dim:#1e3a5f;
+  --green:#22c55e;--green-dim:#052e1c;
+  --red:#ef4444;--red-dim:#2a0c0c;
+  --amber:#f59e0b;--amber-dim:#2a1a04;
+  --purple:#a855f7;
+  --font:-apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif;
+  --mono:'SF Mono',Menlo,Consolas,'Courier New',monospace;
+}
+html,body{height:100%;font-family:var(--font);background:var(--bg);color:var(--text);overflow:hidden}
+
+.app{display:grid;grid-template-rows:48px 1fr auto;grid-template-columns:300px 1fr 280px;height:100vh}
+.header{grid-column:1/-1;background:var(--surface);border-bottom:1px solid var(--border);display:flex;align-items:center;padding:0 16px;gap:16px}
+.flight-list-panel{grid-row:2/4;grid-column:1;background:var(--surface);border-right:1px solid var(--border);overflow-y:auto;padding:12px}
+.map-area{grid-row:2;grid-column:2;position:relative;background:#0d1117}
+.stats-panel{grid-row:2/4;grid-column:3;background:var(--surface);border-left:1px solid var(--border);overflow-y:auto;padding:12px}
+.timeline-area{grid-row:3;grid-column:2;background:var(--surface);border-top:1px solid var(--border);padding:8px 16px;min-height:80px}
+
+.logo{font-weight:700;font-size:16px;letter-spacing:1px;color:var(--accent)}
+.logo span{color:var(--text3);font-weight:400;font-size:12px;margin-left:6px}
+.nav-link{margin-left:auto;font-size:12px;color:var(--text2);text-decoration:none}
+.nav-link:hover{color:var(--accent)}
+
+.panel-title{font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:1px;color:var(--text3);margin-bottom:8px;padding-bottom:4px;border-bottom:1px solid var(--border);display:flex;align-items:center;gap:8px}
+
+/* Flight list */
+.flight-item{background:var(--surface2);border:1px solid var(--border);border-left:3px solid var(--text3);border-radius:5px;padding:8px 10px;cursor:pointer;transition:border-color 0.15s,background 0.15s;margin-bottom:5px}
+.flight-item:hover{background:#1f2937}
+.flight-item.selected{border-color:var(--accent);border-left-color:var(--accent);background:#16203050}
+.flight-item.active{border-left-color:var(--green)}
+.flight-top{display:flex;align-items:center;gap:6px}
+.flight-device{font-weight:600;font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.flight-time{margin-left:auto;font-family:var(--mono);font-size:10px;color:var(--text3);font-variant-numeric:tabular-nums}
+.flight-meta{display:flex;gap:5px;margin-top:4px;flex-wrap:wrap}
+.chip{font-family:var(--mono);font-size:9px;padding:1px 5px;border-radius:3px;letter-spacing:0.3px;background:rgba(100,116,139,0.18);color:var(--text2)}
+.chip.duration{background:var(--accent-dim);color:var(--accent)}
+.chip.alt{background:rgba(168,85,247,0.15);color:var(--purple)}
+.chip.dist{background:rgba(34,197,94,0.12);color:var(--green)}
+.chip.batt{background:var(--amber-dim);color:var(--amber)}
+.empty-note{font-size:11px;color:var(--text3);text-align:center;padding:20px 8px;line-height:1.5}
+
+/* Map */
+.map-canvas{width:100%;height:100%;background:#0d1117;touch-action:none;user-select:none;-webkit-user-select:none}
+.layer-switch{position:absolute;top:10px;right:10px;display:flex;gap:0;background:rgba(17,24,39,0.9);border:1px solid var(--border);border-radius:5px;overflow:hidden;backdrop-filter:blur(8px)}
+.layer-btn{font-family:var(--font);font-size:10px;font-weight:600;padding:5px 9px;background:transparent;border:none;border-right:1px solid var(--border);color:var(--text3);cursor:pointer}
+.layer-btn:last-child{border-right:none}
+.layer-btn:hover{color:var(--text)}
+.layer-btn.active{background:var(--accent-dim);color:var(--accent)}
+.tile-status{position:absolute;top:40px;right:10px;font-family:var(--mono);font-size:10px;color:var(--text3);background:rgba(17,24,39,0.85);padding:2px 6px;border-radius:3px}
+.tile-status:empty{display:none}
+.map-overlay{position:absolute;bottom:12px;left:12px;background:rgba(17,24,39,0.9);border:1px solid var(--border);border-radius:6px;padding:8px 12px;font-family:var(--mono);font-size:11px;color:var(--text2);backdrop-filter:blur(8px)}
+
+/* Channel selector */
+.channel-sel{display:flex;flex-wrap:wrap;gap:4px;margin-bottom:12px}
+.ch-btn{font-family:var(--font);font-size:10px;font-weight:600;padding:3px 8px;background:var(--surface2);border:1px solid var(--border);border-radius:4px;color:var(--text2);cursor:pointer;transition:all 0.12s}
+.ch-btn:hover{border-color:var(--accent);color:var(--accent)}
+.ch-btn.active{background:var(--accent-dim);border-color:var(--accent);color:var(--accent)}
+
+/* Stats cards */
+.stat-grid{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-bottom:12px}
+.stat-card{background:var(--surface2);border:1px solid var(--border);border-radius:6px;padding:8px 10px}
+.stat-label{font-size:10px;color:var(--text3);text-transform:uppercase;letter-spacing:0.5px}
+.stat-value{font-family:var(--mono);font-size:16px;font-weight:600;margin-top:2px;font-variant-numeric:tabular-nums}
+.stat-unit{font-size:11px;color:var(--text3);font-weight:400;margin-left:2px}
+.stat-card.wide{grid-column:1/-1}
+
+/* Timeline */
+.timeline-row{display:flex;align-items:center;gap:12px}
+.timeline-label{font-family:var(--mono);font-size:11px;color:var(--text2);min-width:52px;font-variant-numeric:tabular-nums}
+.timeline-slider{flex:1;accent-color:var(--accent);height:20px}
+.timeline-info{font-family:var(--mono);font-size:10px;color:var(--text3);margin-top:4px;display:flex;gap:16px;flex-wrap:wrap}
+.timeline-info span{white-space:nowrap}
+
+/* Legend */
+.legend{display:flex;align-items:center;gap:6px;margin-bottom:10px;flex-wrap:wrap}
+.legend-bar{width:80px;height:10px;border-radius:2px;border:1px solid var(--border)}
+.legend-label{font-family:var(--mono);font-size:10px;color:var(--text3)}
+
+/* Color bar canvas */
+.color-bar-wrap{margin-bottom:12px}
+.color-bar-canvas{width:100%;height:24px;border-radius:3px;border:1px solid var(--border)}
+
+/* Responsive */
+@media(max-width:900px){
+  .app{grid-template-columns:1fr;grid-template-rows:48px auto 300px auto}
+  .flight-list-panel{grid-row:2;grid-column:1;border-right:none;border-bottom:1px solid var(--border);max-height:200px}
+  .map-area{grid-row:3;grid-column:1}
+  .stats-panel{grid-row:5;grid-column:1;border-left:none;border-top:1px solid var(--border);max-height:250px}
+  .timeline-area{grid-row:4;grid-column:1}
+}
+</style>
+</head>
+<body>
+<div class="app">
+  <header class="header">
+    <div class="logo">MAVGUARD<span>flight review</span></div>
+    <a class="nav-link" href="/">&larr; Live View</a>
+  </header>
+
+  <div class="flight-list-panel">
+    <div class="panel-title">Flights</div>
+    <div id="flight-list"><div class="empty-note">Loading flights…</div></div>
+  </div>
+
+  <div class="map-area">
+    <canvas class="map-canvas" id="map"></canvas>
+    <div class="layer-switch">
+      <button class="layer-btn" data-layer="satellite" onclick="setTileLayer('satellite')">Satellite</button>
+      <button class="layer-btn" data-layer="street" onclick="setTileLayer('street')">Street</button>
+      <button class="layer-btn" data-layer="none" onclick="setTileLayer('none')">None</button>
+    </div>
+    <div class="map-overlay" id="map-info">Select a flight</div>
+    <div class="tile-status" id="tile-status"></div>
+  </div>
+
+  <div class="stats-panel">
+    <div class="panel-title">Color Channel</div>
+    <div class="channel-sel" id="channel-sel"></div>
+    <div id="legend"></div>
+    <div class="color-bar-wrap" id="color-bar-wrap" hidden>
+      <canvas class="color-bar-canvas" id="color-bar"></canvas>
+    </div>
+
+    <div class="panel-title">Flight Summary</div>
+    <div class="stat-grid" id="summary-stats">
+      <div class="empty-note" style="grid-column:1/-1">No flight selected</div>
+    </div>
+
+    <div class="panel-title" style="margin-top:12px">At Cursor</div>
+    <div class="stat-grid" id="cursor-stats">
+      <div class="empty-note" style="grid-column:1/-1">Move the timeline slider</div>
+    </div>
+  </div>
+
+  <div class="timeline-area">
+    <div class="timeline-row">
+      <span class="timeline-label" id="tl-time">--:--</span>
+      <input type="range" class="timeline-slider" id="tl-slider" min="0" max="100" value="0"
+             oninput="onTimelineChange(+this.value)">
+      <span class="timeline-label" id="tl-end">--:--</span>
+    </div>
+    <div class="timeline-info" id="tl-info"></div>
+  </div>
+</div>
+
+<script>
+// ── Color channels ──────────────────────────────────────────────
+const CHANNELS = [
+  {key: 'groundspeed', label: 'Speed', unit: 'm/s', colorA: [59,130,246], colorB: [239,68,68]},
+  {key: 'alt_agl', label: 'Alt AGL', unit: 'm', colorA: [34,197,94], colorB: [168,85,247]},
+  {key: 'alt_msl', label: 'Alt MSL', unit: 'm', colorA: [34,197,94], colorB: [168,85,247]},
+  {key: 'battery_pct', label: 'Battery', unit: '%', colorA: [239,68,68], colorB: [34,197,94]},
+  {key: 'climb', label: 'Climb', unit: 'm/s', colorA: [239,68,68], colorB: [34,197,94]},
+  {key: 'roll', label: 'Roll', unit: '°', colorA: [59,130,246], colorB: [245,158,11]},
+  {key: 'pitch', label: 'Pitch', unit: '°', colorA: [59,130,246], colorB: [245,158,11]},
+  {key: 'heading', label: 'Heading', unit: '°', colorA: [59,130,246], colorB: [239,68,68]},
+];
+
+let activeChannel = 'groundspeed';
+let flights = [];
+let selectedFlightId = null;
+let flightMeta = null;
+let track = [];
+let cursorIdx = 0;
+
+function channelColor(val, ch) {
+  if (val == null || ch._min === ch._max) return `rgb(${ch.colorA.join(',')})`;
+  const t = Math.max(0, Math.min(1, (val - ch._min) / (ch._max - ch._min)));
+  const r = Math.round(ch.colorA[0] + (ch.colorB[0] - ch.colorA[0]) * t);
+  const g = Math.round(ch.colorA[1] + (ch.colorB[1] - ch.colorA[1]) * t);
+  const b = Math.round(ch.colorA[2] + (ch.colorB[2] - ch.colorA[2]) * t);
+  return `rgb(${r},${g},${b})`;
+}
+
+function buildChannelButtons() {
+  const el = document.getElementById('channel-sel');
+  el.innerHTML = CHANNELS.map(c =>
+    `<button class="ch-btn${c.key === activeChannel ? ' active' : ''}"
+             onclick="setChannel('${c.key}')">${c.label}</button>`
+  ).join('');
+}
+
+function setChannel(key) {
+  activeChannel = key;
+  buildChannelButtons();
+  computeChannelRange();
+  renderLegend();
+  drawMap();
+}
+
+function computeChannelRange() {
+  const ch = CHANNELS.find(c => c.key === activeChannel);
+  if (!ch || !track.length) return;
+  let min = Infinity, max = -Infinity;
+  for (const pt of track) {
+    const v = pt[activeChannel];
+    if (v == null) continue;
+    if (v < min) min = v;
+    if (v > max) max = v;
+  }
+  if (!isFinite(min)) { min = 0; max = 1; }
+  if (min === max) { min -= 0.5; max += 0.5; }
+  ch._min = min;
+  ch._max = max;
+}
+
+function renderLegend() {
+  const ch = CHANNELS.find(c => c.key === activeChannel);
+  if (!ch || !track.length) {
+    document.getElementById('legend').innerHTML = '';
+    document.getElementById('color-bar-wrap').hidden = true;
+    return;
+  }
+
+  const canvas = document.getElementById('color-bar');
+  const wrap = document.getElementById('color-bar-wrap');
+  wrap.hidden = false;
+  const w = canvas.parentElement.clientWidth - 2;
+  canvas.width = w * devicePixelRatio;
+  canvas.height = 24 * devicePixelRatio;
+  canvas.style.width = w + 'px';
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(devicePixelRatio, 0, 0, devicePixelRatio, 0, 0);
+  for (let i = 0; i < w; i++) {
+    const t = i / (w - 1);
+    const v = ch._min + (ch._max - ch._min) * t;
+    ctx.fillStyle = channelColor(v, ch);
+    ctx.fillRect(i, 0, 1, 24);
+  }
+
+  const fmt = v => Math.abs(v) >= 100 ? v.toFixed(0) : v.toFixed(1);
+  document.getElementById('legend').innerHTML =
+    `<span class="legend-label">${fmt(ch._min)} ${ch.unit}</span>
+     <span style="flex:1"></span>
+     <span class="legend-label">${ch.label}</span>
+     <span style="flex:1"></span>
+     <span class="legend-label">${fmt(ch._max)} ${ch.unit}</span>`;
+}
+
+// ── Flight list ─────────────────────────────────────────────────
+
+async function loadFlights() {
+  try {
+    const r = await fetch('/api/flights?limit=100');
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    const data = await r.json();
+    flights = data.flights || [];
+  } catch (e) {
+    flights = [];
+  }
+  renderFlightList();
+
+  const params = new URLSearchParams(location.search);
+  const preselect = params.get('id');
+  if (preselect && flights.find(f => f.id === preselect)) {
+    selectFlight(preselect);
+  }
+}
+
+function renderFlightList() {
+  const el = document.getElementById('flight-list');
+  if (!flights.length) {
+    el.innerHTML = '<div class="empty-note">No recorded flights yet.<br><span style="color:var(--text3)">Arm and fly a vehicle through the hub to record a flight.</span></div>';
+    return;
+  }
+  el.innerHTML = flights.map(f => {
+    const sel = f.id === selectedFlightId ? ' selected' : '';
+    const active = !f.end_ts ? ' active' : '';
+    const dt = new Date(f.start_ts * 1000);
+    const date = dt.toLocaleDateString(undefined, {month:'short', day:'numeric'});
+    const time = dt.toLocaleTimeString(undefined, {hour:'2-digit', minute:'2-digit'});
+    const dur = fmtDuration(f.duration_s);
+    const chips = [];
+    chips.push(`<span class="chip duration">${dur}</span>`);
+    if (f.max_alt_agl > 0) chips.push(`<span class="chip alt">${f.max_alt_agl.toFixed(0)}m</span>`);
+    if (f.distance_m > 0) chips.push(`<span class="chip dist">${fmtDist(f.distance_m)}</span>`);
+    if (f.battery_start != null && f.battery_end != null)
+      chips.push(`<span class="chip batt">${f.battery_start}→${f.battery_end}%</span>`);
+    return `<div class="flight-item${sel}${active}" onclick="selectFlight('${f.id}')">
+      <div class="flight-top">
+        <span class="flight-device">${esc(f.device_id)}</span>
+        <span class="flight-time">${date} ${time}</span>
+      </div>
+      <div class="flight-meta">${chips.join('')}</div>
+    </div>`;
+  }).join('');
+}
+
+function fmtDuration(sec) {
+  sec = Math.floor(sec || 0);
+  const h = Math.floor(sec / 3600), m = Math.floor(sec % 3600 / 60), s = sec % 60;
+  if (h) return `${h}h ${m}m`;
+  if (m) return `${m}m ${s}s`;
+  return `${s}s`;
+}
+
+function fmtDist(m) {
+  return m >= 1000 ? (m / 1000).toFixed(1) + ' km' : Math.round(m) + ' m';
+}
+
+function esc(s) {
+  const d = document.createElement('div');
+  d.textContent = s;
+  return d.innerHTML;
+}
+
+// ── Flight selection ────────────────────────────────────────────
+
+async function selectFlight(id) {
+  selectedFlightId = id;
+  renderFlightList();
+  document.getElementById('summary-stats').innerHTML =
+    '<div class="empty-note" style="grid-column:1/-1">Loading track…</div>';
+
+  try {
+    const r = await fetch(`/api/flights/${encodeURIComponent(id)}/track`);
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    const data = await r.json();
+    flightMeta = data.flight;
+    track = data.track || [];
+  } catch (e) {
+    flightMeta = flights.find(f => f.id === id) || null;
+    track = [];
+  }
+
+  computeChannelRange();
+  renderLegend();
+  renderSummary();
+  setupTimeline();
+
+  if (track.length) {
+    cursorIdx = 0;
+    fitTrackBounds();
+    onTimelineChange(0);
+  }
+  drawMap();
+}
+
+function renderSummary() {
+  const el = document.getElementById('summary-stats');
+  if (!flightMeta) {
+    el.innerHTML = '<div class="empty-note" style="grid-column:1/-1">No flight selected</div>';
+    return;
+  }
+  const f = flightMeta;
+  const dt = new Date(f.start_ts * 1000);
+  const date = dt.toLocaleDateString(undefined, {weekday:'short', month:'short', day:'numeric', year:'numeric'});
+  const time = dt.toLocaleTimeString(undefined, {hour:'2-digit', minute:'2-digit', second:'2-digit'});
+
+  el.innerHTML = `
+    <div class="stat-card wide">
+      <div class="stat-label">Date & Time</div>
+      <div class="stat-value" style="font-size:13px">${date} ${time}</div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-label">Duration</div>
+      <div class="stat-value">${fmtDuration(f.duration_s)}</div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-label">Distance</div>
+      <div class="stat-value">${fmtDist(f.distance_m)}</div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-label">Max Alt AGL</div>
+      <div class="stat-value">${f.max_alt_agl.toFixed(1)}<span class="stat-unit">m</span></div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-label">Max Speed</div>
+      <div class="stat-value">${f.max_speed.toFixed(1)}<span class="stat-unit">m/s</span></div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-label">Battery</div>
+      <div class="stat-value">${f.battery_start ?? '--'} → ${f.battery_end ?? '--'}<span class="stat-unit">%</span></div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-label">Track Points</div>
+      <div class="stat-value">${track.length}</div>
+    </div>
+    <div class="stat-card wide">
+      <div class="stat-label">Device</div>
+      <div class="stat-value" style="font-size:13px">${esc(f.device_id)}</div>
+    </div>`;
+}
+
+function renderCursorStats(pt) {
+  const el = document.getElementById('cursor-stats');
+  if (!pt) {
+    el.innerHTML = '<div class="empty-note" style="grid-column:1/-1">Move the timeline slider</div>';
+    return;
+  }
+  const fmt = (v, d) => v != null ? (typeof d === 'number' ? v.toFixed(d) : v) : '--';
+  el.innerHTML = `
+    <div class="stat-card">
+      <div class="stat-label">Speed</div>
+      <div class="stat-value">${fmt(pt.groundspeed, 1)}<span class="stat-unit">m/s</span></div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-label">Alt AGL</div>
+      <div class="stat-value">${fmt(pt.alt_agl, 1)}<span class="stat-unit">m</span></div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-label">Alt MSL</div>
+      <div class="stat-value">${fmt(pt.alt_msl, 1)}<span class="stat-unit">m</span></div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-label">Heading</div>
+      <div class="stat-value">${fmt(pt.heading, 0)}<span class="stat-unit">°</span></div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-label">Climb</div>
+      <div class="stat-value">${fmt(pt.climb, 1)}<span class="stat-unit">m/s</span></div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-label">Battery</div>
+      <div class="stat-value">${fmt(pt.battery_pct, 0)}<span class="stat-unit">%</span></div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-label">Roll</div>
+      <div class="stat-value">${fmt(pt.roll, 1)}<span class="stat-unit">°</span></div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-label">Pitch</div>
+      <div class="stat-value">${fmt(pt.pitch, 1)}<span class="stat-unit">°</span></div>
+    </div>
+    <div class="stat-card wide">
+      <div class="stat-label">Position</div>
+      <div class="stat-value" style="font-size:12px">${fmt(pt.lat, 6)}, ${fmt(pt.lon, 6)}</div>
+    </div>
+    <div class="stat-card wide">
+      <div class="stat-label">Mode</div>
+      <div class="stat-value" style="font-size:13px">${esc(pt.mode || '--')}</div>
+    </div>`;
+}
+
+// ── Timeline ────────────────────────────────────────────────────
+
+function setupTimeline() {
+  const slider = document.getElementById('tl-slider');
+  slider.max = Math.max(0, track.length - 1);
+  slider.value = 0;
+
+  if (!track.length) {
+    document.getElementById('tl-time').textContent = '--:--';
+    document.getElementById('tl-end').textContent = '--:--';
+    document.getElementById('tl-info').innerHTML = '';
+    return;
+  }
+  const t0 = track[0].t, tN = track[track.length - 1].t;
+  document.getElementById('tl-time').textContent = fmtFlightTime(0);
+  document.getElementById('tl-end').textContent = fmtFlightTime(tN - t0);
+}
+
+function onTimelineChange(idx) {
+  if (!track.length) return;
+  cursorIdx = Math.max(0, Math.min(track.length - 1, idx));
+  const pt = track[cursorIdx];
+  const t0 = track[0].t;
+  const elapsed = pt.t - t0;
+  document.getElementById('tl-time').textContent = fmtFlightTime(elapsed);
+
+  const info = document.getElementById('tl-info');
+  info.innerHTML = `<span>T+${fmtFlightTime(elapsed)}</span>
+    <span>${pt.groundspeed != null ? pt.groundspeed.toFixed(1) + ' m/s' : ''}</span>
+    <span>${pt.alt_agl != null ? pt.alt_agl.toFixed(0) + 'm AGL' : ''}</span>
+    <span>${pt.battery_pct != null ? pt.battery_pct + '%' : ''}</span>
+    <span>${pt.mode || ''}</span>`;
+
+  renderCursorStats(pt);
+  drawMap();
+}
+
+function fmtFlightTime(sec) {
+  sec = Math.floor(sec || 0);
+  const m = Math.floor(sec / 60), s = sec % 60;
+  return `${m}:${String(s).padStart(2, '0')}`;
+}
+
+// ── Map (Canvas + Web Mercator) ─────────────────────────────────
+
+const mapCanvas = document.getElementById('map');
+const mapCtx = mapCanvas.getContext('2d');
+let mapCenterLat = 0, mapCenterLon = 0;
+let mapZoom = 17;
+
+const TILE_SIZE = 256;
+
+function lonToWorldX(lon, z) {
+  return (lon + 180) / 360 * TILE_SIZE * Math.pow(2, z);
+}
+function latToWorldY(lat, z) {
+  const s = Math.sin(lat * Math.PI / 180);
+  const clamped = Math.max(-0.9999, Math.min(0.9999, s));
+  return (0.5 - Math.log((1 + clamped) / (1 - clamped)) / (4 * Math.PI))
+         * TILE_SIZE * Math.pow(2, z);
+}
+function worldXToLon(x, z) { return x / (TILE_SIZE * Math.pow(2, z)) * 360 - 180; }
+function worldYToLat(y, z) {
+  const n = Math.PI - 2 * Math.PI * y / (TILE_SIZE * Math.pow(2, z));
+  return 180 / Math.PI * Math.atan(0.5 * (Math.exp(n) - Math.exp(-n)));
+}
+function metresPerPixel(lat, z) {
+  return 156543.03392804097 * Math.cos(lat * Math.PI / 180) / Math.pow(2, z);
+}
+
+// ── Map tiles ───────────────────────────────────────────────────
+
+const TILE_LAYERS = {
+  satellite: {label: 'Satellite', max: 19},
+  street: {label: 'Street', max: 19},
+  none: {label: 'None', max: 22},
+};
+
+let tileLayer = localStorage.getItem('mavguard.tileLayer') || 'satellite';
+const tileCache = new Map();
+const TILE_CACHE_MAX = 400;
+
+function tileUrl(layer, z, x, y) {
+  return `/api/tiles/${layer}/${z}/${x}/${y}`;
+}
+
+function getTile(layer, z, x, y) {
+  const key = `${layer}/${z}/${x}/${y}`;
+  const hit = tileCache.get(key);
+  if (hit) return hit === 'failed' ? null : (hit.complete ? hit : null);
+  const url = tileUrl(layer, z, x, y);
+  if (!url) return null;
+  const img = new Image();
+  img.crossOrigin = 'anonymous';
+  img.onload = () => { scheduleMapDraw(); };
+  img.onerror = () => { tileCache.set(key, 'failed'); };
+  img.src = url;
+  tileCache.set(key, img);
+  if (tileCache.size > TILE_CACHE_MAX) {
+    tileCache.delete(tileCache.keys().next().value);
+  }
+  return null;
+}
+
+let mapDrawPending = false;
+function scheduleMapDraw() {
+  if (mapDrawPending) return;
+  mapDrawPending = true;
+  requestAnimationFrame(() => { mapDrawPending = false; drawMap(); });
+}
+
+function drawTiles(ctx, w, h, z, originX, originY) {
+  const layer = TILE_LAYERS[tileLayer];
+  const tz = Math.max(0, Math.min(layer.max, Math.round(z)));
+  const scale = Math.pow(2, z - tz);
+  const size = TILE_SIZE * scale;
+  const wx0 = originX / Math.pow(2, z - tz), wy0 = originY / Math.pow(2, z - tz);
+  const x0 = Math.floor(wx0 / TILE_SIZE), y0 = Math.floor(wy0 / TILE_SIZE);
+  const x1 = Math.floor((wx0 + w / scale) / TILE_SIZE);
+  const y1 = Math.floor((wy0 + h / scale) / TILE_SIZE);
+  const n = Math.pow(2, tz);
+  let drawn = 0, missing = 0;
+  for (let ty = y0; ty <= y1; ty++) {
+    if (ty < 0 || ty >= n) continue;
+    for (let tx = x0; tx <= x1; tx++) {
+      const wrapped = ((tx % n) + n) % n;
+      const img = getTile(tileLayer, tz, wrapped, ty);
+      const px = tx * TILE_SIZE * scale - originX;
+      const py = ty * TILE_SIZE * scale - originY;
+      if (img) { ctx.drawImage(img, px, py, size + 1, size + 1); drawn++; }
+      else { missing++; }
+    }
+  }
+  if (drawn === 0) drawGrid(ctx, w, h);
+  const el = document.getElementById('tile-status');
+  if (tileLayer === 'none') el.textContent = '';
+  else el.textContent = drawn === 0 ? 'imagery unavailable' : missing ? `${missing} tile(s) loading…` : '';
+}
+
+function setTileLayer(name) {
+  tileLayer = name;
+  localStorage.setItem('mavguard.tileLayer', name);
+  document.querySelectorAll('.layer-btn').forEach(b =>
+    b.classList.toggle('active', b.dataset.layer === name));
+  drawMap();
+}
+
+function drawGrid(ctx, w, h) {
+  ctx.strokeStyle = '#1e293b';
+  ctx.lineWidth = 1;
+  for (let x = 0; x < w; x += 50) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, h); ctx.stroke(); }
+  for (let y = 0; y < h; y += 50) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke(); }
+}
+
+function drawScaleBar(ctx, w, h, mPerPx) {
+  const raw = mPerPx * 100;
+  const nice = [1,2,5,10,20,50,100,200,500,1000,2000,5000].find(v => v >= raw) || raw;
+  const len = nice / mPerPx;
+  const label = nice >= 1000 ? `${(nice / 1000).toFixed(nice % 1000 ? 1 : 0)} km` : `${nice} m`;
+  ctx.strokeStyle = 'rgba(0,0,0,0.6)'; ctx.lineWidth = 4;
+  ctx.beginPath(); ctx.moveTo(20, h - 20); ctx.lineTo(20 + len, h - 20); ctx.stroke();
+  ctx.strokeStyle = '#e2e8f0'; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(20, h - 20); ctx.lineTo(20 + len, h - 20); ctx.stroke();
+  ctx.font = '11px -apple-system, sans-serif'; ctx.textAlign = 'left';
+  ctx.lineWidth = 3; ctx.strokeStyle = 'rgba(0,0,0,0.7)'; ctx.strokeText(label, 20, h - 26);
+  ctx.fillStyle = '#e2e8f0'; ctx.fillText(label, 20, h - 26);
+}
+
+// ── Fit map to track bounds ─────────────────────────────────────
+
+function fitTrackBounds() {
+  if (!track.length) return;
+  let minLat = Infinity, maxLat = -Infinity, minLon = Infinity, maxLon = -Infinity;
+  for (const pt of track) {
+    if (pt.lat == null || pt.lon == null) continue;
+    if (pt.lat < minLat) minLat = pt.lat;
+    if (pt.lat > maxLat) maxLat = pt.lat;
+    if (pt.lon < minLon) minLon = pt.lon;
+    if (pt.lon > maxLon) maxLon = pt.lon;
+  }
+  if (!isFinite(minLat)) return;
+  mapCenterLat = (minLat + maxLat) / 2;
+  mapCenterLon = (minLon + maxLon) / 2;
+
+  const rect = mapCanvas.parentElement.getBoundingClientRect();
+  const w = rect.width * 0.8, h = rect.height * 0.8;
+  if (w <= 0 || h <= 0) { mapZoom = 17; return; }
+
+  for (let z = 20; z >= 2; z--) {
+    const x0 = lonToWorldX(minLon, z), x1 = lonToWorldX(maxLon, z);
+    const y0 = latToWorldY(maxLat, z), y1 = latToWorldY(minLat, z);
+    if (Math.abs(x1 - x0) <= w && Math.abs(y1 - y0) <= h) {
+      mapZoom = z;
+      return;
+    }
+  }
+  mapZoom = 2;
+}
+
+// ── Main draw ───────────────────────────────────────────────────
+
+function drawMap() {
+  const rect = mapCanvas.parentElement.getBoundingClientRect();
+  mapCanvas.width = rect.width * devicePixelRatio;
+  mapCanvas.height = rect.height * devicePixelRatio;
+  mapCanvas.style.width = rect.width + 'px';
+  mapCanvas.style.height = rect.height + 'px';
+  mapCtx.setTransform(devicePixelRatio, 0, 0, devicePixelRatio, 0, 0);
+
+  const w = rect.width, h = rect.height;
+  mapCtx.fillStyle = '#0d1117';
+  mapCtx.fillRect(0, 0, w, h);
+
+  if (!track.length) {
+    mapCtx.fillStyle = '#64748b';
+    mapCtx.font = '14px -apple-system, sans-serif';
+    mapCtx.textAlign = 'center';
+    mapCtx.fillText('Select a flight to view its track', w / 2, h / 2);
+    return;
+  }
+
+  const z = mapZoom;
+  const cx = lonToWorldX(mapCenterLon, z), cy = latToWorldY(mapCenterLat, z);
+  const originX = cx - w / 2, originY = cy - h / 2;
+
+  const toScreen = (lat, lon) => ({
+    x: lonToWorldX(lon, z) - originX,
+    y: latToWorldY(lat, z) - originY,
+  });
+
+  const mPerPx = metresPerPixel(mapCenterLat, z);
+
+  if (tileLayer === 'none') drawGrid(mapCtx, w, h);
+  else drawTiles(mapCtx, w, h, z, originX, originY);
+
+  // Draw colored track
+  const ch = CHANNELS.find(c => c.key === activeChannel);
+  if (track.length > 1 && ch) {
+    mapCtx.lineWidth = 3;
+    mapCtx.lineCap = 'round';
+    mapCtx.lineJoin = 'round';
+
+    for (let i = 1; i < track.length; i++) {
+      const p0 = track[i - 1], p1 = track[i];
+      if (p0.lat == null || p1.lat == null) continue;
+      const s0 = toScreen(p0.lat, p0.lon);
+      const s1 = toScreen(p1.lat, p1.lon);
+      const val = p1[activeChannel];
+      mapCtx.strokeStyle = channelColor(val, ch);
+
+      // Dim segments past the cursor
+      if (i > cursorIdx) mapCtx.globalAlpha = 0.25;
+      else mapCtx.globalAlpha = 1.0;
+
+      mapCtx.beginPath();
+      mapCtx.moveTo(s0.x, s0.y);
+      mapCtx.lineTo(s1.x, s1.y);
+      mapCtx.stroke();
+    }
+    mapCtx.globalAlpha = 1.0;
+  }
+
+  // Start marker (green dot)
+  if (track.length && track[0].lat != null) {
+    const sp = toScreen(track[0].lat, track[0].lon);
+    mapCtx.fillStyle = '#22c55e';
+    mapCtx.strokeStyle = 'rgba(0,0,0,0.6)';
+    mapCtx.lineWidth = 2;
+    mapCtx.beginPath();
+    mapCtx.arc(sp.x, sp.y, 6, 0, Math.PI * 2);
+    mapCtx.fill();
+    mapCtx.stroke();
+  }
+
+  // End marker (red dot)
+  if (track.length > 1) {
+    const ep = track[track.length - 1];
+    if (ep.lat != null) {
+      const sp = toScreen(ep.lat, ep.lon);
+      mapCtx.fillStyle = '#ef4444';
+      mapCtx.strokeStyle = 'rgba(0,0,0,0.6)';
+      mapCtx.lineWidth = 2;
+      mapCtx.beginPath();
+      mapCtx.arc(sp.x, sp.y, 6, 0, Math.PI * 2);
+      mapCtx.fill();
+      mapCtx.stroke();
+    }
+  }
+
+  // Cursor position (white triangle)
+  const cur = track[cursorIdx];
+  if (cur && cur.lat != null) {
+    const cp = toScreen(cur.lat, cur.lon);
+    mapCtx.save();
+    mapCtx.translate(cp.x, cp.y);
+    const hdg = (cur.heading || 0) * Math.PI / 180;
+    mapCtx.rotate(hdg);
+    mapCtx.fillStyle = '#fff';
+    mapCtx.beginPath();
+    mapCtx.moveTo(0, -12);
+    mapCtx.lineTo(7, 8);
+    mapCtx.lineTo(0, 4);
+    mapCtx.lineTo(-7, 8);
+    mapCtx.closePath();
+    mapCtx.fill();
+    mapCtx.strokeStyle = 'rgba(0,0,0,0.5)';
+    mapCtx.lineWidth = 1.5;
+    mapCtx.stroke();
+    mapCtx.restore();
+  }
+
+  drawScaleBar(mapCtx, w, h, mPerPx);
+
+  if (cur && cur.lat != null) {
+    document.getElementById('map-info').textContent =
+      `${cur.lat.toFixed(6)}, ${cur.lon.toFixed(6)} | ${(cur.alt_agl || 0).toFixed(0)}m AGL | ${(cur.heading || 0).toFixed(0)}°`;
+  }
+}
+
+// ── Map interaction ─────────────────────────────────────────────
+
+let isDragging = false, dragStart = null, dragCenterLat = 0, dragCenterLon = 0;
+
+mapCanvas.addEventListener('mousedown', e => {
+  if (e.button !== 0) return;
+  isDragging = true;
+  dragStart = {x: e.clientX, y: e.clientY};
+  dragCenterLat = mapCenterLat;
+  dragCenterLon = mapCenterLon;
+});
+
+window.addEventListener('mousemove', e => {
+  if (!isDragging) return;
+  const dx = e.clientX - dragStart.x;
+  const dy = e.clientY - dragStart.y;
+  const z = mapZoom;
+  mapCenterLon = worldXToLon(lonToWorldX(dragCenterLon, z) - dx, z);
+  mapCenterLat = worldYToLat(latToWorldY(dragCenterLat, z) - dy, z);
+  drawMap();
+});
+
+window.addEventListener('mouseup', () => { isDragging = false; });
+
+mapCanvas.addEventListener('wheel', e => {
+  e.preventDefault();
+  mapZoom = Math.max(2, Math.min(22, mapZoom + (e.deltaY > 0 ? -0.5 : 0.5)));
+  drawMap();
+}, {passive: false});
+
+// Touch pan
+let touchStart = null, touchCenterLat = 0, touchCenterLon = 0;
+mapCanvas.addEventListener('touchstart', e => {
+  if (e.touches.length === 1) {
+    touchStart = {x: e.touches[0].clientX, y: e.touches[0].clientY};
+    touchCenterLat = mapCenterLat;
+    touchCenterLon = mapCenterLon;
+  }
+}, {passive: true});
+mapCanvas.addEventListener('touchmove', e => {
+  if (!touchStart || e.touches.length !== 1) return;
+  const dx = e.touches[0].clientX - touchStart.x;
+  const dy = e.touches[0].clientY - touchStart.y;
+  const z = mapZoom;
+  mapCenterLon = worldXToLon(lonToWorldX(touchCenterLon, z) - dx, z);
+  mapCenterLat = worldYToLat(latToWorldY(touchCenterLat, z) - dy, z);
+  drawMap();
+}, {passive: true});
+mapCanvas.addEventListener('touchend', () => { touchStart = null; });
+
+// Keyboard: arrow keys for timeline
+document.addEventListener('keydown', e => {
+  if (!track.length) return;
+  const slider = document.getElementById('tl-slider');
+  if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') {
+    e.preventDefault();
+    const v = Math.max(0, cursorIdx - 1);
+    slider.value = v;
+    onTimelineChange(v);
+  } else if (e.key === 'ArrowRight' || e.key === 'ArrowUp') {
+    e.preventDefault();
+    const v = Math.min(track.length - 1, cursorIdx + 1);
+    slider.value = v;
+    onTimelineChange(v);
+  } else if (e.key === 'Home') {
+    slider.value = 0;
+    onTimelineChange(0);
+  } else if (e.key === 'End') {
+    slider.value = track.length - 1;
+    onTimelineChange(track.length - 1);
+  }
+});
+
+// ── Init ────────────────────────────────────────────────────────
+
+window.addEventListener('resize', () => { drawMap(); renderLegend(); });
+buildChannelButtons();
+setTileLayer(tileLayer);
+drawMap();
+loadFlights();
+</script>
+</body>
+</html>

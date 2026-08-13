@@ -1,0 +1,15 @@
+apiVersion: 1
+
+datasources:
+  - name: InfluxDB - Flights
+    type: influxdb
+    access: proxy
+    url: http://influxdb:8086
+    jsonData:
+      version: Flux
+      organization: homelab
+      defaultBucket: flights
+    secureJsonData:
+      token: ${INFLUXDB_GRAFANA_TOKEN}
+    isDefault: true
+    editable: true

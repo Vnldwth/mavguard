@@ -9,8 +9,9 @@ import signal
 import sys
 from pathlib import Path
 
+from mavguard.hub.influxdb import InfluxConfig
 from mavguard.hub.logstore import LogConfig
-from mavguard.hub.server import AuthInfo, Hub, HubConfig
+from mavguard.hub.server import AuthInfo, Hub, HubConfig, VideoConfig
 from mavguard.hub.tiles import TileConfig
 
 if sys.version_info >= (3, 11):
@@ -33,8 +34,11 @@ def load_hub_config(path: Path) -> HubConfig:
     auth_raw = raw.get("auth", {})
     tiles_raw = raw.get("tiles", {})
     agents_raw = raw.get("agents", {})
+    video_raw = raw.get("video", {})
+    influx_raw = raw.get("influxdb", {})
 
-    known = set(HubConfig.__dataclass_fields__) - {"log", "auth", "tiles"}
+    known = set(HubConfig.__dataclass_fields__) - {
+        "log", "auth", "tiles", "video", "influxdb"}
     cfg = HubConfig(**{k: v for k, v in hub_raw.items() if k in known})
     if log_raw:
         log_known = set(LogConfig.__dataclass_fields__)
@@ -46,6 +50,14 @@ def load_hub_config(path: Path) -> HubConfig:
         tile_known = set(TileConfig.__dataclass_fields__)
         cfg.tiles = TileConfig(**{k: v for k, v in tiles_raw.items()
                                   if k in tile_known})
+    if video_raw:
+        video_known = set(VideoConfig.__dataclass_fields__)
+        cfg.video = VideoConfig(**{k: v for k, v in video_raw.items()
+                                   if k in video_known})
+    if influx_raw:
+        influx_known = set(InfluxConfig.__dataclass_fields__)
+        cfg.influxdb = InfluxConfig(**{k: v for k, v in influx_raw.items()
+                                       if k in influx_known})
     if agents_raw:
         if "tokens" in agents_raw:
             cfg.agent_tokens = list(agents_raw["tokens"])

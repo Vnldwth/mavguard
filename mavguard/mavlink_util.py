@@ -231,8 +231,52 @@ def _build_raw_v2_frame(
 
 # CRC extras for messages we build raw frames for
 _CRC_EXTRA: dict[int, int] = {
+    66: 148,   # REQUEST_DATA_STREAM
     512: 100,  # CONTROL_STATUS — from development dialect
 }
+
+# MAV_DATA_STREAM ids. ALL (0) is the blunt instrument and the one every
+# ArduPilot build honours; the rest let a bandwidth-constrained link ask for
+# only what it renders.
+STREAM_ALL = 0
+STREAM_RAW_SENSORS = 1
+STREAM_EXTENDED_STATUS = 2
+STREAM_POSITION = 6
+STREAM_EXTRA1 = 10          # ATTITUDE
+STREAM_EXTRA2 = 11          # VFR_HUD
+STREAM_EXTRA3 = 12
+
+
+def build_request_data_stream_v2(
+    system_id: int,
+    component_id: int,
+    target_system: int,
+    target_component: int,
+    stream_id: int,
+    rate_hz: int,
+    seq: int,
+    start: bool = True,
+) -> bytes:
+    """Ask the autopilot to start streaming telemetry.
+
+    ArduPilot does not volunteer telemetry on a link nobody has asked. Against
+    a stock SITL, a client that only listens sees HEARTBEAT and nothing else —
+    no ATTITUDE, no GLOBAL_POSITION_INT — which presents as a vehicle that is
+    connected and completely blank. Real autopilots over serial usually have
+    non-zero SRn_* defaults and so appear to work without this, which is
+    exactly why the gap survived: the failure only shows up on TCP/UDP links.
+
+    Field order is the size-sorted wire layout: rate (u16) before the u8s.
+    """
+    payload = struct.pack(
+        "<HBBBB",
+        rate_hz & 0xFFFF,
+        target_system,
+        target_component,
+        stream_id,
+        1 if start else 0,
+    )
+    return _build_raw_v2_frame(system_id, component_id, 66, payload, seq)
 
 
 def _mavlink_crc(data: bytes, msg_id: int) -> int:

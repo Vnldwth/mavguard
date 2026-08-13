@@ -314,8 +314,10 @@ class TestTelemetryDecoder:
         d = TelemetryDecoder()
         d.feed(heartbeat(), 0, 1.0)
         summary = d.state.summary()
-        assert set(summary) == {"armed", "mode", "battery_pct", "satellites",
-                                "fix_type", "lat", "lon", "alt_agl"}
+        assert set(summary) == {"armed", "mode", "battery_pct", "battery_mv",
+                                "satellites", "fix_type", "lat", "lon",
+                                "alt_msl", "alt_agl", "heading",
+                                "groundspeed", "climb", "roll", "pitch"}
 
 
 # ── Log store ────────────────────────────────────────────────────────

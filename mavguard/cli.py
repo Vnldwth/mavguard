@@ -31,6 +31,15 @@ def main() -> None:
         help="Enable debug logging",
     )
     parser.add_argument(
+        "--log-dir",
+        help="Directory for JSONL audit logs (overrides config)",
+    )
+    parser.add_argument(
+        "--no-logging",
+        action="store_true",
+        help="Disable audit logging to disk",
+    )
+    parser.add_argument(
         "--version",
         action="version",
         version=f"mavguard {__version__}",
@@ -52,6 +61,11 @@ def main() -> None:
         logging.getLogger("mavguard").warning(
             "Config %s not found, using defaults", args.config
         )
+
+    if args.log_dir:
+        config.log.directory = args.log_dir
+    if args.no_logging:
+        config.log.enabled = False
 
     asyncio.run(_run(config))
 

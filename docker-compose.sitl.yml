@@ -17,23 +17,36 @@
 # SITL serves MAVLink on TCP 5760 (in-container). Point mavguard's FC
 # transport at sitl:5760 and it behaves exactly as it does against a real
 # autopilot over a serial link.
+#
+# ⚠️ SITL is SILENT until a GCS asks it to talk. Measured against this image:
+# with no REQUEST_DATA_STREAM it emits 501 bytes in 12s — HEARTBEAT and
+# nothing else. Send a heartbeat + REQUEST_DATA_STREAM and the same 12s
+# carries 30 KB with ATTITUDE, GLOBAL_POSITION_INT, SYS_STATUS and VFR_HUD.
+# The built-in sim pushes telemetry unprompted, so it never exercised this;
+# the broker now requests streams on FC connect (see broker._request_streams).
+# A connected-but-blank vehicle is the symptom if that ever regresses.
+#
+# Also note SITL blocks on "Waiting for connection ...." until something
+# opens serial0 — the container looks hung for its first few seconds.
 
 services:
   sitl:
     image: radarku/ardupilot-sitl:latest
     container_name: mavguard-sitl
     restart: unless-stopped
-    # --out pushes a second stream to the host in case you want to attach
-    # MAVProxy or QGC directly, bypassing mavguard, to compare behaviour.
-    command: >
-      /ardupilot/Tools/autotest/sim_vehicle.py
-      --vehicle ArduCopter
-      --frame quad
-      --custom-location=33.4445,-117.5843,30,0
-      --no-rebuild
-      --no-mavproxy
-      --speedup 1
-      -I0
+    # The image's ENTRYPOINT already runs sim_vehicle.py and interpolates these
+    # env vars. Do NOT set `command:` — the entrypoint is `/bin/sh -c "<script>"`,
+    # so anything in `command` becomes positional args to sh and is silently
+    # dropped. The sim then runs at its defaults and you get a quad in Australia.
+    environment:
+      VEHICLE: ArduCopter
+      MODEL: quad
+      INSTANCE: "0"
+      LAT: "33.4445"          # San Clemente, matching the built-in sim
+      LON: "-117.5843"
+      ALT: "30"
+      DIR: "0"
+      SPEEDUP: "1"
     ports:
       - "5760:5760"   # primary MAVLink TCP — this is what mavguard dials
       - "5762:5762"   # secondary, for a direct GCS attach

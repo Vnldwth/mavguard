@@ -11,6 +11,11 @@ from pathlib import Path
 
 from mavguard.broker import Broker
 from mavguard.config import MavguardConfig, load_config
+from mavguard.hub.logstore import DeviceLog, LogConfig
+from mavguard.hub.telemetry import TelemetryDecoder
+from mavguard.mavlink_util import extract_frames
+from mavguard.router.video import VideoManager
+from mavguard.video import CameraSpec
 from mavguard.router.bridge import (
     HubClientTransport, HubControlServer, SourceFcTransport, decode,
 )
@@ -50,6 +55,18 @@ class RouterConfig:
     # Physical proximity is the authorisation. Deliberately explicit, because
     # it is the wrong answer anywhere a network can reach.
     trust_local: bool = False
+    # Cameras this companion publishes, as CameraSpec dicts. The companion
+    # knows what is physically plugged into it; the hub does not, so the
+    # aircraft declares its own cameras at registration rather than someone
+    # keeping a roster in sync by hand.
+    cameras: list = field(default_factory=list)
+    # Where to push video. Empty means "ask the hub at registration", which
+    # is the normal case — the companion should not need the ground topology
+    # baked into its config.
+    video_publish_url: str = ""
+    log_dir: str = "/var/lib/mavguard-router/logs"
+    log_enabled: bool = True
+    log_snapshot_interval_s: float = 5.0
     extra: dict = field(default_factory=dict)
 
 
@@ -72,6 +89,52 @@ class Router:
         self._clients: HubClientTransport | None = None
         self._control: HubControlServer | None = None
         self._ws = None
+
+        # Validate cameras at construction, not at first frame: a bad encoder
+        # profile should stop the router starting with a clear message, not
+        # surface an hour later as a black rectangle on the ground.
+        self._cameras: list[CameraSpec] = [
+            CameraSpec.from_dict(c) if isinstance(c, dict) else c
+            for c in (config.cameras or [])
+        ]
+        for cam in self._cameras:
+            cam.validate()
+        self._video: VideoManager | None = None
+
+        self._decoder = TelemetryDecoder()
+        self._telem_buf = bytearray()
+        log_cfg = LogConfig(
+            enabled=config.log_enabled,
+            directory=config.log_dir,
+            snapshot_interval_s=config.log_snapshot_interval_s,
+        )
+        device_id = config.agent_id or config.name or "local"
+        self._flight_log = DeviceLog(device_id, log_cfg)
+
+    async def _start_video(self, reply: dict) -> None:
+        """Bring the encoders up once the hub has told us where to publish.
+
+        Started after attachment rather than at boot so a companion that
+        cannot reach the ground is not burning CPU encoding frames nobody can
+        watch — and so the hub, not the aircraft, owns the ground topology.
+        """
+        if not self._cameras or self._video is not None:
+            return
+        base = (self._config.video_publish_url
+                or reply.get("video_publish_url", ""))
+        if not base:
+            log.warning(
+                "%d camera(s) configured but the hub offered no publish URL "
+                "and none is set locally — video is off.", len(self._cameras))
+            return
+        path = reply.get("device_id") or self._config.agent_id or "device"
+        self._video = VideoManager(self._cameras, base, path)
+        await self._video.start()
+
+    async def _stop_video(self) -> None:
+        if self._video:
+            await self._video.stop()
+            self._video = None
 
     @property
     def stats(self) -> dict:
@@ -105,7 +168,9 @@ class Router:
             self._clients = HubClientTransport(self._send_binary)
             self._control = HubControlServer(self._send_text,
                                              self._broker._on_control_message)
-            self._broker.inject(fc=SourceFcTransport(self._source),
+            fc_transport = SourceFcTransport(self._source)
+            fc_transport.add_tap(self._record_vehicle_data)
+            self._broker.inject(fc=fc_transport,
                                 clients=[self._clients],
                                 control=self._control)
             await self._broker.start()
@@ -140,6 +205,7 @@ class Router:
 
     async def stop(self) -> None:
         self._running = False
+        await self._stop_video()
         if self._broker:
             await self._broker.stop()     # also stops the source it owns
             self._broker = None
@@ -147,11 +213,26 @@ class Router:
         elif self._source:
             await self._source.stop()
             self._source = None
+        self._flight_log.close()
+
+    # ── local telemetry recording ──────────────────────────────
+
+    def _record_vehicle_data(self, data: bytes) -> None:
+        """Decode and log telemetry from the vehicle, independent of the hub."""
+        import time as _time
+        self._telem_buf.extend(data)
+        now = _time.time()
+        for frame, msg_id in extract_frames(self._telem_buf):
+            for event in self._decoder.feed(frame, msg_id, now):
+                kind = event.pop("event")
+                self._flight_log.write_event(kind, event, now)
+        self._flight_log.maybe_snapshot(self._decoder.state.summary(), now)
 
     # ── local vehicle → queue ────────────────────────────────────
 
     def _on_local_data(self, data: bytes) -> None:
         self._received += len(data)
+        self._record_vehicle_data(data)
         try:
             self._queue.put_nowait(data)
         except asyncio.QueueFull:
@@ -181,7 +262,9 @@ class Router:
                         "source": self._source.describe() if self._source else "",
                         "notes": self._config.notes,
                         "capabilities": (["authority"] if self._broker
-                                         else []),
+                                         else []) + (["video"] if self._cameras
+                                                     else []),
+                        "cameras": [c.to_dict() for c in self._cameras],
                         **self._config.extra,
                     })
 
@@ -191,6 +274,11 @@ class Router:
                                   reply.get("reason", reply))
                         return False
                     log.info("Attached to hub as device %r", reply.get("device_id"))
+                    self._flight_log.write_event("hub_link_up", {
+                        "hub": self._config.hub_url,
+                        "device_id": reply.get("device_id", ""),
+                    })
+                    await self._start_video(reply)
                     if not reply.get("command_relay"):
                         log.warning(
                             "Telemetry-only: this router enforces no authority, "
@@ -267,6 +355,7 @@ class Router:
             if self._clients:
                 self._clients.drop_all()
             self._ws = None
+        self._flight_log.write_event("hub_link_down")
         log.warning("Hub link closed")
 
     async def _on_hub_binary(self, frame: bytes) -> None:

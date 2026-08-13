@@ -46,6 +46,21 @@ cache_dir = "/var/lib/mavguard-hub/tiles"
 cache_max_mb = 512
 timeout_s = 10.0
 
+# Flight data platform. When enabled the hub writes live telemetry to InfluxDB
+# as it arrives, and tracks flight sessions (arm → disarm) with accumulated
+# metadata. The token needs write access to the bucket.
+#
+# Disabled by default — enable in the deployed config with the write token
+# from the flight-data CT.
+[influxdb]
+enabled = false
+url = "http://192.0.2.145:8086"
+token = ""
+org = "homelab"
+bucket = "flights"
+flush_interval_s = 2.0
+batch_size = 500
+
 # mavguard-router agents. A router runs beside a vehicle the hub can't reach —
 # a laptop holding a telemetry radio, a Pi wired to the flight controller —
 # and connects outbound, which is the only direction that works from an
@@ -56,3 +71,16 @@ timeout_s = 10.0
 [agents]
 tokens = []
 remember = true
+
+[video]
+# Off until the MediaMTX sidecar is up. With this false the hub reports no
+# cameras and the WHEP proxy 404s — video simply doesn't exist, rather than
+# half-existing and timing out.
+enabled = true
+# Reachable from the hub container. Service name, not localhost: inside a
+# container 127.0.0.1 is the container's own loopback.
+mediamtx_url = "http://mediamtx:8889"
+# Handed to routers at registration — this is what a companion pushes to, so
+# it must be reachable from the aircraft across the Silvus link. Replace the
+# host with the ground station's address on that network.
+publish_url = "rtsp://192.0.2.102:8554"

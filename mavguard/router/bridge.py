@@ -68,6 +68,11 @@ class SourceFcTransport(FcTransport):
     def __init__(self, source):
         self._source = source
         self._on_data: Callable[[bytes], None] | None = None
+        self._taps: list[Callable[[bytes], None]] = []
+
+    def add_tap(self, callback: Callable[[bytes], None]) -> None:
+        """Register a passive listener that sees every byte from the FC."""
+        self._taps.append(callback)
 
     async def start(self, on_data: Callable[[bytes], None]) -> None:
         self._on_data = on_data
@@ -76,6 +81,8 @@ class SourceFcTransport(FcTransport):
     def _feed(self, data: bytes) -> None:
         if self._on_data:
             self._on_data(data)
+        for tap in self._taps:
+            tap(data)
 
     async def write(self, data: bytes) -> None:
         await self._source.send(data)

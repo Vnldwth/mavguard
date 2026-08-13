@@ -59,6 +59,12 @@ class Device:
     # powered down without losing its entry.
     enabled: bool = True
     notes: str = ""
+    # Cameras this vehicle publishes. Populated by the router at registration
+    # for agent devices (the companion knows what it has plugged in), or set
+    # by hand for a dial device. Video is metadata to the hub — the frames
+    # themselves never traverse this process, only the description of where
+    # to find them. See mavguard/video.py for the encoding contract.
+    cameras: list[dict] = field(default_factory=list)
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
 
@@ -73,6 +79,7 @@ class Device:
         if self.attach not in VALID_ATTACH:
             raise ValueError(
                 f"attach must be one of {', '.join(VALID_ATTACH)}")
+        self.validate_cameras()
         # An agent brings its own connection, so it needs no reachable host.
         if self.attach == "agent":
             return
@@ -80,6 +87,21 @@ class Device:
                          ("ws_port", self.ws_port)):
             if not isinstance(p, int) or not (1 <= p <= 65535):
                 raise ValueError(f"{label} must be 1-65535")
+
+    def validate_cameras(self) -> None:
+        """Reject a camera set that would be unplayable or link-hostile.
+
+        Done here rather than at stream time because the failure mode we're
+        avoiding — a camera that publishes fine and renders as a black
+        rectangle — gives no signal at the moment it matters.
+        """
+        if not self.cameras:
+            return
+        from mavguard.video import VideoConfigError, video_plan_for
+        try:
+            video_plan_for(self).validate()
+        except VideoConfigError as exc:
+            raise ValueError(str(exc)) from exc
 
     def endpoint(self) -> str:
         if self.attach == "agent":

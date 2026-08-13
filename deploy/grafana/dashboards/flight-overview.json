@@ -1,0 +1,223 @@
+{
+  "uid": "mavguard-flight-overview",
+  "title": "Flight Overview",
+  "tags": ["mavguard", "flights"],
+  "timezone": "browser",
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "refresh": "",
+  "schemaVersion": 39,
+  "templating": {
+    "list": [
+      {
+        "name": "device",
+        "type": "query",
+        "label": "Device",
+        "query": {
+          "query": "import \"influxdata/influxdb/schema\"\nschema.tagValues(bucket: \"flights\", tag: \"device\")",
+          "language": "flux"
+        },
+        "datasource": {"type": "influxdb", "uid": "${DS_INFLUXDB_-_FLIGHTS}"},
+        "current": {},
+        "multi": false,
+        "includeAll": true,
+        "refresh": 2
+      },
+      {
+        "name": "flight",
+        "type": "query",
+        "label": "Flight",
+        "query": {
+          "query": "import \"influxdata/influxdb/schema\"\nschema.tagValues(bucket: \"flights\", tag: \"flight\")",
+          "language": "flux"
+        },
+        "datasource": {"type": "influxdb", "uid": "${DS_INFLUXDB_-_FLIGHTS}"},
+        "current": {},
+        "multi": false,
+        "includeAll": true,
+        "refresh": 2
+      }
+    ]
+  },
+  "panels": [
+    {
+      "title": "Altitude Profile",
+      "type": "timeseries",
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 0},
+      "datasource": {"type": "influxdb", "uid": "${DS_INFLUXDB_-_FLIGHTS}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "lengthm",
+          "custom": {"lineWidth": 2, "fillOpacity": 10, "gradientMode": "scheme"}
+        },
+        "overrides": [
+          {"matcher": {"id": "byName", "options": "alt_agl"}, "properties": [{"id": "displayName", "value": "Alt AGL"}, {"id": "color", "value": {"mode": "fixed", "fixedColor": "green"}}]},
+          {"matcher": {"id": "byName", "options": "alt_msl"}, "properties": [{"id": "displayName", "value": "Alt MSL"}, {"id": "color", "value": {"mode": "fixed", "fixedColor": "blue"}}]}
+        ]
+      },
+      "targets": [
+        {
+          "query": "from(bucket: \"flights\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"telemetry\")\n  |> filter(fn: (r) => r._field == \"alt_agl\" or r._field == \"alt_msl\")\n  |> filter(fn: (r) => if \"${device}\" != \"$__all\" then r.device == \"${device}\" else true)\n  |> filter(fn: (r) => if \"${flight}\" != \"$__all\" then r.flight == \"${flight}\" else true)\n  |> aggregateWindow(every: v.windowPeriod, fn: mean, createEmpty: false)",
+          "datasource": {"type": "influxdb", "uid": "${DS_INFLUXDB_-_FLIGHTS}"}
+        }
+      ]
+    },
+    {
+      "title": "Ground Speed",
+      "type": "timeseries",
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 0},
+      "datasource": {"type": "influxdb", "uid": "${DS_INFLUXDB_-_FLIGHTS}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "velocityms",
+          "custom": {"lineWidth": 2, "fillOpacity": 8, "gradientMode": "scheme"},
+          "color": {"mode": "fixed", "fixedColor": "orange"}
+        }
+      },
+      "targets": [
+        {
+          "query": "from(bucket: \"flights\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"telemetry\")\n  |> filter(fn: (r) => r._field == \"groundspeed\")\n  |> filter(fn: (r) => if \"${device}\" != \"$__all\" then r.device == \"${device}\" else true)\n  |> filter(fn: (r) => if \"${flight}\" != \"$__all\" then r.flight == \"${flight}\" else true)\n  |> aggregateWindow(every: v.windowPeriod, fn: mean, createEmpty: false)",
+          "datasource": {"type": "influxdb", "uid": "${DS_INFLUXDB_-_FLIGHTS}"}
+        }
+      ]
+    },
+    {
+      "title": "Battery",
+      "type": "timeseries",
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 8},
+      "datasource": {"type": "influxdb", "uid": "${DS_INFLUXDB_-_FLIGHTS}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "min": 0, "max": 100,
+          "custom": {"lineWidth": 2, "fillOpacity": 15, "gradientMode": "scheme"},
+          "color": {"mode": "continuous-GrYlRd"},
+          "thresholds": {"mode": "absolute", "steps": [{"color": "red", "value": null}, {"color": "yellow", "value": 20}, {"color": "green", "value": 40}]}
+        },
+        "overrides": [
+          {"matcher": {"id": "byName", "options": "battery_mv"}, "properties": [{"id": "unit", "value": "mvolt"}, {"id": "displayName", "value": "Voltage (mV)"}, {"id": "custom.axisPlacement", "value": "right"}, {"id": "min", "value": null}, {"id": "max", "value": null}]}
+        ]
+      },
+      "targets": [
+        {
+          "query": "from(bucket: \"flights\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"telemetry\")\n  |> filter(fn: (r) => r._field == \"battery_pct\" or r._field == \"battery_mv\")\n  |> filter(fn: (r) => if \"${device}\" != \"$__all\" then r.device == \"${device}\" else true)\n  |> filter(fn: (r) => if \"${flight}\" != \"$__all\" then r.flight == \"${flight}\" else true)\n  |> aggregateWindow(every: v.windowPeriod, fn: mean, createEmpty: false)",
+          "datasource": {"type": "influxdb", "uid": "${DS_INFLUXDB_-_FLIGHTS}"}
+        }
+      ]
+    },
+    {
+      "title": "Attitude (Roll / Pitch)",
+      "type": "timeseries",
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 8},
+      "datasource": {"type": "influxdb", "uid": "${DS_INFLUXDB_-_FLIGHTS}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "degree",
+          "custom": {"lineWidth": 1, "fillOpacity": 0}
+        },
+        "overrides": [
+          {"matcher": {"id": "byName", "options": "roll"}, "properties": [{"id": "displayName", "value": "Roll"}, {"id": "color", "value": {"mode": "fixed", "fixedColor": "blue"}}]},
+          {"matcher": {"id": "byName", "options": "pitch"}, "properties": [{"id": "displayName", "value": "Pitch"}, {"id": "color", "value": {"mode": "fixed", "fixedColor": "yellow"}}]}
+        ]
+      },
+      "targets": [
+        {
+          "query": "from(bucket: \"flights\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"telemetry\")\n  |> filter(fn: (r) => r._field == \"roll\" or r._field == \"pitch\")\n  |> filter(fn: (r) => if \"${device}\" != \"$__all\" then r.device == \"${device}\" else true)\n  |> filter(fn: (r) => if \"${flight}\" != \"$__all\" then r.flight == \"${flight}\" else true)\n  |> aggregateWindow(every: v.windowPeriod, fn: mean, createEmpty: false)",
+          "datasource": {"type": "influxdb", "uid": "${DS_INFLUXDB_-_FLIGHTS}"}
+        }
+      ]
+    },
+    {
+      "title": "Climb Rate",
+      "type": "timeseries",
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 16},
+      "datasource": {"type": "influxdb", "uid": "${DS_INFLUXDB_-_FLIGHTS}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "velocityms",
+          "custom": {"lineWidth": 2, "fillOpacity": 10, "gradientMode": "scheme"},
+          "color": {"mode": "continuous-BlYlRd"}
+        }
+      },
+      "targets": [
+        {
+          "query": "from(bucket: \"flights\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"telemetry\")\n  |> filter(fn: (r) => r._field == \"climb\")\n  |> filter(fn: (r) => if \"${device}\" != \"$__all\" then r.device == \"${device}\" else true)\n  |> filter(fn: (r) => if \"${flight}\" != \"$__all\" then r.flight == \"${flight}\" else true)\n  |> aggregateWindow(every: v.windowPeriod, fn: mean, createEmpty: false)",
+          "datasource": {"type": "influxdb", "uid": "${DS_INFLUXDB_-_FLIGHTS}"}
+        }
+      ]
+    },
+    {
+      "title": "Ground Track (2D)",
+      "description": "Latitude vs Longitude scatter — a 2D overhead view of the flight path.",
+      "type": "xychart",
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 16},
+      "datasource": {"type": "influxdb", "uid": "${DS_INFLUXDB_-_FLIGHTS}"},
+      "fieldConfig": {
+        "defaults": {
+          "custom": {"pointSize": {"fixed": 3}},
+          "color": {"mode": "fixed", "fixedColor": "blue"}
+        }
+      },
+      "options": {
+        "seriesMapping": "manual",
+        "series": [
+          {
+            "x": {"field": "lon"},
+            "y": {"field": "lat"}
+          }
+        ]
+      },
+      "targets": [
+        {
+          "query": "from(bucket: \"flights\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"telemetry\")\n  |> filter(fn: (r) => r._field == \"lat\" or r._field == \"lon\")\n  |> filter(fn: (r) => if \"${device}\" != \"$__all\" then r.device == \"${device}\" else true)\n  |> filter(fn: (r) => if \"${flight}\" != \"$__all\" then r.flight == \"${flight}\" else true)\n  |> aggregateWindow(every: v.windowPeriod, fn: mean, createEmpty: false)\n  |> pivot(rowKey: [\"_time\"], columnKey: [\"_field\"], valueColumn: \"_value\")\n  |> filter(fn: (r) => exists r.lat and exists r.lon)",
+          "datasource": {"type": "influxdb", "uid": "${DS_INFLUXDB_-_FLIGHTS}"}
+        }
+      ]
+    },
+    {
+      "title": "Satellites & Fix Type",
+      "type": "timeseries",
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 24},
+      "datasource": {"type": "influxdb", "uid": "${DS_INFLUXDB_-_FLIGHTS}"},
+      "fieldConfig": {
+        "defaults": {
+          "custom": {"lineWidth": 2, "fillOpacity": 5}
+        },
+        "overrides": [
+          {"matcher": {"id": "byName", "options": "satellites"}, "properties": [{"id": "displayName", "value": "Satellites"}, {"id": "color", "value": {"mode": "fixed", "fixedColor": "cyan"}}]},
+          {"matcher": {"id": "byName", "options": "fix_type"}, "properties": [{"id": "displayName", "value": "Fix Type"}, {"id": "custom.axisPlacement", "value": "right"}, {"id": "color", "value": {"mode": "fixed", "fixedColor": "purple"}}]}
+        ]
+      },
+      "targets": [
+        {
+          "query": "from(bucket: \"flights\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"telemetry\")\n  |> filter(fn: (r) => r._field == \"satellites\" or r._field == \"fix_type\")\n  |> filter(fn: (r) => if \"${device}\" != \"$__all\" then r.device == \"${device}\" else true)\n  |> filter(fn: (r) => if \"${flight}\" != \"$__all\" then r.flight == \"${flight}\" else true)\n  |> aggregateWindow(every: v.windowPeriod, fn: mean, createEmpty: false)",
+          "datasource": {"type": "influxdb", "uid": "${DS_INFLUXDB_-_FLIGHTS}"}
+        }
+      ]
+    },
+    {
+      "title": "Flight Events",
+      "type": "logs",
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 24},
+      "datasource": {"type": "influxdb", "uid": "${DS_INFLUXDB_-_FLIGHTS}"},
+      "targets": [
+        {
+          "query": "from(bucket: \"flights\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"flight_events\")\n  |> filter(fn: (r) => if \"${device}\" != \"$__all\" then r.device == \"${device}\" else true)\n  |> filter(fn: (r) => if \"${flight}\" != \"$__all\" then r.flight == \"${flight}\" else true)\n  |> pivot(rowKey: [\"_time\"], columnKey: [\"_field\"], valueColumn: \"_value\")",
+          "datasource": {"type": "influxdb", "uid": "${DS_INFLUXDB_-_FLIGHTS}"}
+        }
+      ]
+    }
+  ],
+  "time": {"from": "now-6h", "to": "now"},
+  "__inputs": [
+    {
+      "name": "DS_INFLUXDB_-_FLIGHTS",
+      "label": "InfluxDB - Flights",
+      "description": "",
+      "type": "datasource",
+      "pluginId": "influxdb",
+      "pluginName": "InfluxDB"
+    }
+  ]
+}

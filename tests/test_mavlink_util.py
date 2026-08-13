@@ -1,5 +1,7 @@
 """Tests for MAVLink frame parsing."""
 
+import struct
+
 from mavguard.mavlink_util import (
     MAVLINK_V1_STX,
     MAVLINK_V2_STX,
@@ -120,3 +122,33 @@ def test_v2_large_msg_id():
     frames = extract_frames(buf)
     assert len(frames) == 1
     assert frames[0][1] == 300
+
+
+def test_request_data_stream_wire_format():
+    """Pin the size-sorted layout: rate (u16) comes before the u8 fields.
+
+    Getting this wrong doesn't raise — the autopilot just ignores the request
+    and the vehicle looks connected and blank, which is the exact failure this
+    message exists to prevent.
+    """
+    from mavguard.mavlink_util import build_request_data_stream_v2, STREAM_ALL
+
+    frame = build_request_data_stream_v2(
+        system_id=255, component_id=190, target_system=1, target_component=1,
+        stream_id=STREAM_ALL, rate_hz=4, seq=7,
+    )
+    assert frame[0] == 0xFD          # v2
+    assert frame[1] == 6             # payload length
+    payload = frame[10:16]
+    rate, tsys, tcomp, sid, start = struct.unpack("<HBBBB", payload)
+    assert (rate, tsys, tcomp, sid, start) == (4, 1, 1, 0, 1)
+
+    parsed = extract_frames(bytearray(frame))
+    assert [msg_id for _f, msg_id in parsed] == [66]
+
+
+def test_request_data_stream_can_stop():
+    from mavguard.mavlink_util import build_request_data_stream_v2
+
+    frame = build_request_data_stream_v2(255, 190, 0, 0, 0, 4, 1, start=False)
+    assert frame[15] == 0

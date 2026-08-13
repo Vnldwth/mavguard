@@ -28,9 +28,13 @@ from urllib.parse import quote
 
 from aiohttp import ClientError, ClientSession, ClientTimeout, WSMsgType, web
 
+from mavguard.hub.flights import FlightStore
+from mavguard.hub.influxdb import InfluxConfig, InfluxWriter
 from mavguard.hub.logstore import LogConfig, LogStore
 from mavguard.hub.registry import DeviceRegistry, slugify
 from mavguard.hub.session import AgentSession, DeviceSession, LinkState
+from mavguard.hub.video_proxy import VideoProxy
+from mavguard.video import contract_summary, video_plan_for
 from mavguard.hub.tiles import (
     USER_AGENT, TileCache, TileConfig, content_type_of,
     validate as validate_tile)
@@ -64,6 +68,26 @@ class AuthInfo:
 
 
 @dataclass
+class VideoConfig:
+    """Where the MediaMTX sidecar lives, and what the companions publish to.
+
+    `publish_url` is handed to routers at registration so a companion does not
+    need the ground topology baked into its own config — it asks the hub where
+    to push and pushes there.
+    """
+
+    enabled: bool = False
+    # Reachable from the hub process (compose service name, not localhost —
+    # inside a container 127.0.0.1 is the container's own loopback).
+    mediamtx_url: str = "http://mediamtx:8889"
+    # Reachable from the aircraft's companion computer over the Silvus link.
+    publish_url: str = "rtsp://mediamtx:8554"
+
+    def to_dict(self) -> dict:
+        return {"enabled": self.enabled, "publish_url": self.publish_url}
+
+
+@dataclass
 class HubConfig:
     bind: str = "0.0.0.0"
     port: int = 5800
@@ -77,6 +101,8 @@ class HubConfig:
     log: LogConfig = field(default_factory=LogConfig)
     auth: AuthInfo = field(default_factory=AuthInfo)
     tiles: TileConfig = field(default_factory=TileConfig)
+    video: VideoConfig = field(default_factory=VideoConfig)
+    influxdb: InfluxConfig = field(default_factory=InfluxConfig)
     # Shared secrets a mavguard-router must present to attach. Empty means
     # any router that can reach the hub may register a vehicle — acceptable
     # on a trusted LAN, not on anything exposed.
@@ -92,6 +118,11 @@ class Hub:
         self._registry = DeviceRegistry(config.registry_file)
         self._logs = LogStore(config.log)
         self._tiles = TileCache(config.tiles)
+        self._influx = InfluxWriter(config.influxdb)
+        self._flights = FlightStore(config.log.directory)
+        self._http: ClientSession | None = None
+        self._video = VideoProxy(config.video.mediamtx_url,
+                                 lambda: self._ensure_http())
         self._sessions: dict[str, DeviceSession] = {}
 
         self._app = web.Application()
@@ -107,11 +138,18 @@ class Hub:
 
     def _setup_routes(self) -> None:
         self._app.router.add_get("/", self._serve_ui)
+        self._app.router.add_get("/flights", self._serve_flights)
         self._app.router.add_get("/api/mode", self._api_mode)
         # The OAuth provider redirects back here; the page finishes the flow.
         self._app.router.add_get("/auth/callback", self._serve_ui)
         self._app.router.add_get("/api/devices/{device_id}/log", self._api_log)
+        self._app.router.add_get("/api/flights", self._api_flights)
+        self._app.router.add_get("/api/flights/{flight_id}", self._api_flight)
+        self._app.router.add_get("/api/flights/{flight_id}/track", self._api_flight_track)
         self._app.router.add_get("/api/tiles/{layer}/{z}/{x}/{y}", self._api_tile)
+        self._app.router.add_get("/api/devices/{device_id}/video", self._api_video)
+        # WHEP is POST for the offer and DELETE to tear the session down.
+        self._app.router.add_route("*", "/video/{path:.+}/whep", self._whep)
         self._app.router.add_get("/hub", self._ws_hub)
         self._app.router.add_get("/agent", self._ws_agent)
         self._app.router.add_get("/device/{device_id}/mavlink", self._ws_mavlink)
@@ -122,6 +160,8 @@ class Hub:
     # ── lifecycle ────────────────────────────────────────────────
 
     async def start(self) -> None:
+        await self._influx.start()
+
         for device in self._registry.enabled():
             await self._ensure_session(device.id)
 
@@ -157,10 +197,34 @@ class Hub:
         if self._runner:
             await self._runner.cleanup()
             self._runner = None
+        if self._http and not self._http.closed:
+            await self._http.close()
+        self._http = None
+        await self._influx.stop()
         self._logs.close()
         log.info("Hub stopped")
 
     # ── sessions ─────────────────────────────────────────────────
+
+    def _on_telemetry(self, device_id: str, kind: str, data: dict,
+                      state: dict, now: float) -> None:
+        """Called by every session on each decoded event and snapshot.
+        Writes to InfluxDB and tracks flight sessions."""
+        tracker = self._flights.for_device(device_id)
+        flight_id = tracker.current_flight_id
+
+        if kind == "snapshot":
+            tracker.on_snapshot(state, now)
+            self._influx.write_telemetry(device_id, flight_id, state, now)
+        else:
+            completed = tracker.on_event(kind, data, state, now)
+            self._influx.write_event(device_id, flight_id, kind, data, now)
+            if kind == "armed":
+                flight_id = tracker.current_flight_id
+            if completed:
+                self._influx.write_event(
+                    device_id, completed.id, "flight_complete",
+                    completed.to_dict(), now)
 
     async def _ensure_session(self, device_id: str) -> DeviceSession | None:
         device = self._registry.get(device_id)
@@ -174,7 +238,8 @@ class Hub:
         session = self._sessions.get(device_id)
         if session is None:
             session = DeviceSession(device, self._logs.for_device(device_id),
-                                    on_change=self._broadcast_status_for)
+                                    on_change=self._broadcast_status_for,
+                                    on_telemetry=self._on_telemetry)
             self._sessions[device_id] = session
         session.device = device
         if device.enabled and not session.running:
@@ -196,6 +261,12 @@ class Hub:
         if not index.is_file():
             return web.Response(text="UI not found", status=404)
         return web.FileResponse(index)
+
+    async def _serve_flights(self, request: web.Request) -> web.StreamResponse:
+        page = UI_DIR / "flights.html"
+        if not page.is_file():
+            return web.Response(text="Flight review UI not found", status=404)
+        return web.FileResponse(page)
 
     async def _api_mode(self, request: web.Request) -> web.Response:
         """The UI hits this on load to decide whether to show the roster."""
@@ -236,6 +307,134 @@ class Hub:
             "days": device_log.days(),
             "records": records,
         })
+
+    async def _api_flights(self, request: web.Request) -> web.Response:
+        """List flights across all devices, newest first."""
+        device_id = request.query.get("device")
+        limit = int(request.query.get("limit", 50))
+        if device_id:
+            tracker = self._flights.for_device(device_id)
+            flights = tracker.list_flights(limit=limit)
+        else:
+            flights = self._flights.all_flights(limit=limit)
+        return web.json_response({"flights": flights})
+
+    async def _api_flight(self, request: web.Request) -> web.Response:
+        """Get metadata for one flight."""
+        flight_id = request.match_info["flight_id"]
+        for device in self._registry.all():
+            tracker = self._flights.for_device(device.id)
+            flight = tracker.get_flight(flight_id)
+            if flight:
+                return web.json_response({"flight": flight.to_dict()})
+        return web.json_response({"error": "flight not found"}, status=404)
+
+    async def _api_flight_track(self, request: web.Request) -> web.Response:
+        """Get the GPS track for a flight from the JSONL log.
+
+        Returns an array of {t, lat, lon, alt_agl, alt_msl, heading,
+        groundspeed, roll, pitch, battery_pct, mode} points — the full
+        snapshot stream for that flight's time window.
+        """
+        flight_id = request.match_info["flight_id"]
+        flight = None
+        for device in self._registry.all():
+            tracker = self._flights.for_device(device.id)
+            flight = tracker.get_flight(flight_id)
+            if flight:
+                break
+        if not flight:
+            return web.json_response({"error": "flight not found"}, status=404)
+
+        device_log = self._logs.for_device(flight.device_id)
+        records = device_log.read(day=flight.log_day,
+                                  kinds={"snapshot"},
+                                  limit=self._config.log.max_read_lines)
+
+        track = []
+        for rec in records:
+            t = rec.get("t", 0)
+            if t < flight.start_ts:
+                continue
+            if flight.end_ts and t > flight.end_ts:
+                break
+            if rec.get("lat") is None:
+                continue
+            track.append({
+                "t": t,
+                "lat": rec.get("lat"),
+                "lon": rec.get("lon"),
+                "alt_agl": rec.get("alt_agl"),
+                "alt_msl": rec.get("alt_msl"),
+                "heading": rec.get("heading"),
+                "groundspeed": rec.get("groundspeed"),
+                "climb": rec.get("climb"),
+                "roll": rec.get("roll"),
+                "pitch": rec.get("pitch"),
+                "battery_pct": rec.get("battery_pct"),
+                "mode": rec.get("mode"),
+            })
+        return web.json_response({
+            "flight": flight.to_dict(),
+            "track": track,
+        })
+
+    def _ensure_http(self) -> ClientSession:
+        """One shared client session, created lazily inside the running loop.
+
+        Built here rather than in __init__ because aiohttp binds a session to
+        the loop that created it, and the hub is constructed before its loop
+        is running.
+        """
+        if self._http is None or self._http.closed:
+            self._http = ClientSession()
+        return self._http
+
+    async def _api_video(self, request: web.Request) -> web.StreamResponse:
+        """What cameras a device has, and where the browser should fetch them.
+
+        Viewing is deliberately not gated on ownership. Video follows the same
+        rule as telemetry — everyone connected sees it — because the entire
+        point of the authority model is to control what reaches the aircraft,
+        not what the crew is allowed to look at. Only *commanding* a camera or
+        gimbal would gate on the payload-op role.
+        """
+        device = self._registry.get(request.match_info["device_id"])
+        if device is None:
+            return web.json_response({"error": "unknown device"}, status=404)
+
+        cfg = self._config.video
+        if not cfg.enabled:
+            return web.json_response({"enabled": False, "cameras": []})
+
+        plan = video_plan_for(device)
+        cameras = []
+        for cam in plan.cameras:
+            if not cam.enabled:
+                continue
+            path = plan.path_for(cam)
+            cameras.append({
+                "id": cam.id,
+                "name": cam.name,
+                "path": path,
+                # Same-origin: the browser never learns the sidecar exists.
+                "whep": f"/video/{path}/whep",
+                "bitrate_kbps": cam.bitrate_kbps,
+                "width": cam.width,
+                "height": cam.height,
+                "fps": cam.fps,
+            })
+        return web.json_response({
+            "enabled": True,
+            "device_id": device.id,
+            "cameras": cameras,
+            "contract": contract_summary(),
+        })
+
+    async def _whep(self, request: web.Request) -> web.StreamResponse:
+        if not self._config.video.enabled:
+            return web.json_response({"error": "video disabled"}, status=404)
+        return await self._video.handle(request, request.match_info["path"])
 
     async def _api_tile(self, request: web.Request) -> web.StreamResponse:
         """Serve a map tile from cache, fetching it upstream if we can.
@@ -528,7 +727,8 @@ class Hub:
 
         session = AgentSession(device, self._logs.for_device(device.id),
                                send=send_upstream, send_text=send_text,
-                               on_change=self._broadcast_status_for)
+                               on_change=self._broadcast_status_for,
+                               on_telemetry=self._on_telemetry)
         session.has_authority = has_authority
         self._sessions[device.id] = session
         await session.start()
@@ -536,8 +736,14 @@ class Hub:
             log.warning("Agent %s advertises no authority — link is "
                         "telemetry-only; commands will not be relayed",
                         device.id)
-        await self._send(ws, {"op": "registered", "device_id": device.id,
-                              "command_relay": has_authority})
+        reply = {"op": "registered", "device_id": device.id,
+                 "command_relay": has_authority}
+        if self._config.video.enabled:
+            # The aircraft asks the ground where to publish rather than
+            # carrying ground topology in its own config — so moving the
+            # sidecar doesn't mean reflashing every companion computer.
+            reply["video_publish_url"] = self._config.video.publish_url
+        await self._send(ws, reply)
         await self._broadcast_roster()
         log.info("Agent %s attached from %s as %s", name, peer, device.id)
 
@@ -597,6 +803,20 @@ class Hub:
         """Create or reuse the roster entry for an attaching agent."""
         agent_id = (reg.get("agent_id") or "").strip()
         source = (reg.get("source") or "").strip() or f"agent@{peer}"
+        # The companion is authoritative about its own cameras — it can see
+        # what is plugged into it and the hub cannot. A camera set that fails
+        # the encoding contract is dropped rather than refused: video is not
+        # worth losing a vehicle's telemetry over.
+        cameras = reg.get("cameras") or []
+        if cameras:
+            try:
+                from mavguard.video import CameraSpec, VideoPlan
+                VideoPlan(device_id=slugify(name),
+                          cameras=[CameraSpec.from_dict(c) for c in cameras]).validate()
+            except Exception as exc:
+                log.warning("Agent %s sent unusable camera config, ignoring: %s",
+                            name, exc)
+                cameras = []
 
         # A returning field kit should reclaim its own entry, not accumulate
         # "field-quad-2", "field-quad-3" every time it reconnects.
@@ -605,17 +825,19 @@ class Hub:
                 if dev.agent_id == agent_id:
                     return self._registry.update(
                         dev.id, name=name, source=source, attach="agent",
-                        enabled=True)
+                        cameras=cameras, enabled=True)
 
         existing = self._registry.get(slugify(name))
         if existing is not None:
             if existing.attach != "agent":
                 return None            # don't hijack a dialled device's entry
             return self._registry.update(existing.id, name=name, source=source,
-                                         agent_id=agent_id, enabled=True)
+                                         agent_id=agent_id, cameras=cameras,
+                                         enabled=True)
 
         return self._registry.add(name=name, host="", attach="agent",
                                   source=source, agent_id=agent_id,
+                                  cameras=cameras,
                                   notes=reg.get("notes", ""))
 
     # ── per-device relays ────────────────────────────────────────

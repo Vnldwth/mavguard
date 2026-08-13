@@ -206,6 +206,16 @@ html,body{height:100%;font-family:var(--font);background:var(--bg);color:var(--t
 /* Identity */
 .ident{display:flex;align-items:center;gap:8px;background:var(--surface2);border:1px solid var(--border);border-radius:5px;padding:7px 9px}
 .ident-name{font-size:12px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.video-wrap{position:relative;background:#000;border:1px solid var(--line);
+  border-radius:4px;aspect-ratio:16/9;overflow:hidden;display:flex;
+  align-items:center;justify-content:center}
+.video-wrap video{width:100%;height:100%;object-fit:contain;display:none}
+.video-wrap.live video{display:block}
+.video-msg{position:absolute;color:var(--text3);font-size:11px;text-align:center;
+  padding:0 12px;pointer-events:none}
+.video-wrap.live .video-msg{display:none}
+.mini-sel{background:var(--bg2);color:var(--text);border:1px solid var(--line);
+  border-radius:3px;font-size:10px;padding:1px 4px;margin-left:8px;max-width:120px}
 .ident-exp{font-family:var(--mono);font-size:10px;color:var(--text3);margin-left:auto}
 .role-badge{font-family:var(--mono);font-size:10px;padding:2px 7px;border-radius:3px;text-transform:uppercase;letter-spacing:0.5px}
 .role-badge.pilot{background:var(--accent-dim);color:var(--accent)}
@@ -242,6 +252,7 @@ html,body{height:100%;font-family:var(--font);background:var(--bg);color:var(--t
 <div class="app">
   <header class="header">
     <div class="logo">MAVGUARD<span>web ui</span></div>
+    <a href="/flights" style="font-size:12px;color:var(--text2);text-decoration:none;margin-left:8px" onmouseover="this.style.color='var(--accent)'" onmouseout="this.style.color='var(--text2)'">Flights</a>
     <div class="conn-status">
       <span class="role-badge observer" id="role-badge" hidden>observer</span>
       <div class="conn-dot off" id="dot-mav"></div>
@@ -397,6 +408,19 @@ html,body{height:100%;font-family:var(--font);background:var(--bg);color:var(--t
       <button class="ctrl-btn" id="btn-request" onclick="sendCtrl('request')" disabled>Request Transfer</button>
       <button class="ctrl-btn danger" id="btn-force" onclick="sendCtrl('force_claim',{priority:10})" disabled>Force Claim</button>
     </div>
+
+    <div class="panel-title">
+      Video
+      <select id="cam-select" class="mini-sel" title="Camera"
+              onchange="if (videoWanted) startVideo()"></select>
+      <span class="mini-btn" id="btn-video" style="margin-left:auto"
+            onclick="videoPc ? stopVideo(true) : startVideo()">Start</span>
+    </div>
+    <div class="video-wrap" id="video-wrap">
+      <video id="video" playsinline muted autoplay></video>
+      <div class="video-msg" id="video-msg">No cameras on this vehicle.</div>
+    </div>
+    <div class="ack-line" id="video-status">&nbsp;</div>
 
     <div class="panel-title">Flight Deck</div>
     <div class="deck locked" id="deck">
@@ -615,15 +639,89 @@ function decodeJwt(token) {
   } catch (e) { return null; }
 }
 
+// The identity lives in localStorage, not sessionStorage: sessionStorage is
+// scoped to one tab and discarded when it closes, so opening the UI in a
+// second tab — or reopening the browser — meant a full redirect through
+// Authentik every time even though the Authentik session was still valid.
+// The PKCE verifier stays in sessionStorage, where per-tab-and-discard is
+// exactly what you want for a single-use secret.
 function loadIdentity() {
   try {
-    const saved = JSON.parse(sessionStorage.getItem(AUTH_KEY) || 'null');
+    const saved = JSON.parse(localStorage.getItem(AUTH_KEY) ||
+                             sessionStorage.getItem(AUTH_KEY) || 'null');
     // A token that's already expired is worse than none — it produces a
-    // confusing "logged in but everything is denied" state.
+    // confusing "logged in but everything is denied" state. But a refresh
+    // token outlives the access token, so an expired one is still worth
+    // keeping: renewIdentity() can trade it for a fresh token silently.
     if (saved && saved.expires_at > Date.now() / 1000 + 30) return saved;
+    if (saved && saved.refresh_token) return saved;
   } catch (e) { /* fall through */ }
-  sessionStorage.removeItem(AUTH_KEY);
+  clearIdentity();
   return null;
+}
+
+function saveIdentity(id) {
+  try { localStorage.setItem(AUTH_KEY, JSON.stringify(id)); } catch (e) { /* private mode */ }
+  sessionStorage.removeItem(AUTH_KEY);
+}
+
+function clearIdentity() {
+  try { localStorage.removeItem(AUTH_KEY); } catch (e) { /* ignore */ }
+  sessionStorage.removeItem(AUTH_KEY);
+}
+
+// Renew before the token dies rather than after. Without this the first
+// symptom of expiry is a command being denied mid-flight, which is the worst
+// possible moment to discover you need to sign in again.
+const RENEW_MARGIN_S = 120;
+let renewTimer = null;
+
+function scheduleRenewal() {
+  if (renewTimer) { clearTimeout(renewTimer); renewTimer = null; }
+  if (!identity || !identity.refresh_token) return;
+  const delay = Math.max(5, identity.expires_at - Date.now() / 1000 - RENEW_MARGIN_S);
+  renewTimer = setTimeout(renewIdentity, delay * 1000);
+}
+
+async function renewIdentity() {
+  if (!identity || !identity.refresh_token) return false;
+  const discovery = await fetchDiscovery();
+  if (!discovery) { scheduleRenewal(); return false; }
+  try {
+    const r = await fetch(discovery.token_endpoint, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/x-www-form-urlencoded'},
+      body: new URLSearchParams({
+        grant_type: 'refresh_token',
+        refresh_token: identity.refresh_token,
+        client_id: authConfig.client_id,
+      }),
+    });
+    if (!r.ok) throw new Error(`token endpoint returned ${r.status}`);
+    identity = identityFromTokens(await r.json(), identity.refresh_token);
+    saveIdentity(identity);
+    renderIdentity();
+    scheduleRenewal();
+    return true;
+  } catch (e) {
+    // Don't sign the user out on a transient failure — a dropped link should
+    // not evict a session that Authentik still considers valid.
+    logEvent(`Session renewal failed: ${e.message}`, 'denied');
+    scheduleRenewal();
+    return false;
+  }
+}
+
+function identityFromTokens(tokens, fallbackRefresh) {
+  const token = tokens.id_token || tokens.access_token;
+  const claims = decodeJwt(token) || {};
+  return {
+    token,
+    refresh_token: tokens.refresh_token || fallbackRefresh || '',
+    expires_at: claims.exp || (Date.now() / 1000 + (tokens.expires_in || 3600)),
+    name: claims.preferred_username || claims.name || claims.email || claims.sub,
+    groups: claims.groups || [],
+  };
 }
 
 async function beginLogin() {
@@ -642,7 +740,11 @@ async function beginLogin() {
     response_type: 'code',
     client_id: authConfig.client_id,
     redirect_uri: `${location.origin}/auth/callback`,
-    scope: (authConfig.scopes || ['openid', 'profile', 'email', 'groups']).join(' '),
+    // offline_access is what makes Authentik issue a refresh token; without
+    // it the session ends hard when the access token expires and the user
+    // is bounced through a full redirect mid-session.
+    scope: (authConfig.scopes ||
+            ['openid', 'profile', 'email', 'groups', 'offline_access']).join(' '),
     state,
     code_challenge: await challengeFor(verifier),
     code_challenge_method: 'S256',
@@ -695,15 +797,16 @@ async function completeLoginIfReturning() {
     });
     if (!r.ok) throw new Error(`token endpoint returned ${r.status}`);
     const tokens = await r.json();
-    const token = tokens.id_token || tokens.access_token;
-    const claims = decodeJwt(token) || {};
-    identity = {
-      token,
-      expires_at: claims.exp || (Date.now() / 1000 + 3600),
-      name: claims.preferred_username || claims.name || claims.email || claims.sub,
-      groups: claims.groups || [],
-    };
-    sessionStorage.setItem(AUTH_KEY, JSON.stringify(identity));
+    identity = identityFromTokens(tokens, '');
+    saveIdentity(identity);
+    scheduleRenewal();
+    if (!identity.refresh_token) {
+      // Authentik only issues one when offline_access is both requested and
+      // permitted by the provider's scope mapping. Without it the session
+      // ends hard at token expiry, so say so rather than letting the user
+      // rediscover it as a surprise logout.
+      logEvent('No refresh token issued — grant offline_access to stay signed in', 'denied');
+    }
     logEvent(`Signed in as ${identity.name}`, 'claim');
     return true;
   } catch (e) {
@@ -712,9 +815,145 @@ async function completeLoginIfReturning() {
   }
 }
 
+// ── video ────────────────────────────────────────────────────────
+//
+// WHEP: POST an SDP offer, get an SDP answer, media then flows peer-to-peer
+// straight from MediaMTX. Only the signalling goes through the hub, which is
+// why a few KB of SDP is the entire cost to the hub of carrying video.
+//
+// Viewing is not gated on ownership — video follows telemetry's rule, that
+// everyone connected can watch. Ownership governs what reaches the aircraft.
+
+// Absolute against the origin, never relative: after the OIDC redirect the
+// page's path is /auth/callback, and a relative fetch would resolve to
+// /auth/api/... and 404. That bug already cost an afternoon once.
+function apiBase() { return location.origin; }
+
+let videoCameras = [];
+let videoPc = null;
+let videoResource = null;      // WHEP session URL, for teardown
+let videoWanted = false;
+
+function videoStatus(text) {
+  const el = document.getElementById('video-status');
+  if (el) el.textContent = text || '\u00a0';
+}
+
+async function loadCameras(deviceId) {
+  videoCameras = [];
+  const sel = document.getElementById('cam-select');
+  const msg = document.getElementById('video-msg');
+  if (!deviceId) {
+    // Direct mode talks to one broker and has no hub to ask.
+    if (sel) sel.innerHTML = '';
+    if (msg) msg.textContent = 'Video is available in hub mode.';
+    return;
+  }
+  try {
+    const r = await fetch(`${apiBase()}/api/devices/${encodeURIComponent(deviceId)}/video`);
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    const info = await r.json();
+    videoCameras = info.enabled ? (info.cameras || []) : [];
+  } catch (e) {
+    videoCameras = [];
+  }
+  if (sel) {
+    sel.innerHTML = videoCameras
+      .map(c => `<option value="${c.id}">${c.name}</option>`).join('');
+  }
+  if (msg) {
+    msg.textContent = videoCameras.length
+      ? 'Press Start to view.'
+      : 'No cameras on this vehicle.';
+  }
+  const btn = document.getElementById('btn-video');
+  if (btn) btn.hidden = videoCameras.length === 0;
+}
+
+function selectedCamera() {
+  const sel = document.getElementById('cam-select');
+  if (!sel || !videoCameras.length) return null;
+  return videoCameras.find(c => c.id === sel.value) || videoCameras[0];
+}
+
+async function startVideo() {
+  const cam = selectedCamera();
+  if (!cam) return;
+  await stopVideo(false);
+  videoWanted = true;
+  videoStatus(`Connecting to ${cam.name}…`);
+
+  const pc = new RTCPeerConnection({iceServers: []});
+  videoPc = pc;
+  // recvonly: the browser is a viewer. Saying so up front stops the browser
+  // asking for camera permission, which it otherwise will.
+  pc.addTransceiver('video', {direction: 'recvonly'});
+
+  const stream = new MediaStream();
+  pc.ontrack = (ev) => {
+    stream.addTrack(ev.track);
+    const v = document.getElementById('video');
+    if (v && v.srcObject !== stream) v.srcObject = stream;
+    document.getElementById('video-wrap').classList.add('live');
+    videoStatus(`${cam.name} — live`);
+  };
+  pc.onconnectionstatechange = () => {
+    if (!videoPc || pc !== videoPc) return;
+    if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {
+      document.getElementById('video-wrap').classList.remove('live');
+      videoStatus(`${cam.name} — link lost`);
+      // Only retry if the user still wants video; a manual Stop must stick.
+      if (videoWanted) setTimeout(() => { if (videoWanted) startVideo(); }, 3000);
+    }
+  };
+
+  try {
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    const r = await fetch(apiBase() + cam.whep, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/sdp'},
+      body: offer.sdp,
+    });
+    if (!r.ok) throw new Error(`WHEP ${r.status}`);
+    videoResource = r.headers.get('Location') || null;
+    const answer = await r.text();
+    await pc.setRemoteDescription({type: 'answer', sdp: answer});
+    const btn = document.getElementById('btn-video');
+    if (btn) btn.textContent = 'Stop';
+  } catch (e) {
+    // The common case is a camera that simply isn't publishing — the aircraft
+    // is off, or the encoder hasn't come up yet. Say that rather than
+    // presenting it as a fault.
+    videoStatus(`${cam.name} unavailable — ${e.message}`);
+    await stopVideo(false);
+  }
+}
+
+async function stopVideo(userInitiated = true) {
+  if (userInitiated) videoWanted = false;
+  const pc = videoPc;
+  videoPc = null;
+  if (pc) { try { pc.close(); } catch (e) { /* already gone */ } }
+  if (videoResource) {
+    // Best-effort: tell MediaMTX to drop the session so it isn't holding a
+    // peer connection for a browser that has gone away.
+    fetch(apiBase() + videoResource, {method: 'DELETE'}).catch(() => {});
+    videoResource = null;
+  }
+  const v = document.getElementById('video');
+  if (v) v.srcObject = null;
+  const wrap = document.getElementById('video-wrap');
+  if (wrap) wrap.classList.remove('live');
+  const btn = document.getElementById('btn-video');
+  if (btn) btn.textContent = 'Start';
+  if (userInitiated) videoStatus('');
+}
+
 function logout() {
   identity = null;
-  sessionStorage.removeItem(AUTH_KEY);
+  if (renewTimer) { clearTimeout(renewTimer); renewTimer = null; }
+  clearIdentity();
   disconnect();
   renderIdentity();
   logEvent('Signed out');
@@ -782,6 +1021,14 @@ async function detectMode() {
   identity = loadIdentity();
   if (authConfig.required) {
     if (await completeLoginIfReturning()) { /* token now in hand */ }
+  }
+  // A stored identity may have been sitting on disk past its expiry while the
+  // browser was closed. Trading the refresh token for a fresh one here is the
+  // difference between "reopen the tab and keep working" and "sign in again".
+  if (identity && identity.expires_at <= Date.now() / 1000 + RENEW_MARGIN_S) {
+    await renewIdentity();
+  } else {
+    scheduleRenewal();
   }
   renderIdentity();
 
@@ -1135,6 +1382,10 @@ function fmtDuration(sec) {
 function selectDevice(id) {
   if (selectedDevice === id) return;
   disconnect();
+  // Switching aircraft must tear the video session down too, or the previous
+  // vehicle's camera keeps playing under the new vehicle's telemetry — which
+  // is a genuinely dangerous thing for a GCS to show.
+  stopVideo(true);
   selectedDevice = id;
   resetVehicleState();
   renderRoster();
@@ -1142,6 +1393,7 @@ function selectDevice(id) {
   logEvent(`Watching ${dev ? dev.name : id}`);
   const {host, port} = serverOrigin();
   connect(host, port, `/device/${id}`);
+  loadCameras(id);
 }
 
 function resetVehicleState() {

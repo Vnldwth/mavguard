@@ -1,0 +1,64 @@
+# MediaMTX — the only process that touches video frames.
+#
+# It exists so the hub doesn't have to. The hub is an asyncio Python process
+# whose job is relaying MAVLink and holding authority state; pushing a few
+# megabits per camera through it would add jitter to exactly the path that
+# must not jitter. MediaMTX is a Go server built for this, so video goes
+# companion → here → browser and never enters the hub's event loop.
+#
+# Companions PUSH to us (RTSP over TCP, outbound from the aircraft) and
+# browsers PULL via WebRTC/WHEP. Both directions are outbound-initiated from
+# the side behind NAT, which is the only arrangement that survives a field
+# network or a Silvus mesh with no inbound route.
+
+logLevel: info
+logDestinations: [stdout]
+
+# ── ingest: companions publishing in ─────────────────────────────
+rtsp: yes
+rtspAddress: :8554
+# TCP for ingest: the companion→ground hop has already crossed the radio by
+# the time it reaches us, so this leg is a normal network and we would rather
+# not lose packets on it. The lossy leg is handled camera-side (see
+# mavguard/video.py — RTSP sources are pulled over UDP there, on purpose).
+rtspTransports: [tcp]
+rtspAuthMethods: [basic]
+
+rtmp: no
+hls: no          # WebRTC is the delivery path; HLS's 2-6s is useless in flight
+srt: no
+# MoQ is unused and otherwise opens a listener on :8892 and generates a
+# self-signed cert at every start. Surface we don't need.
+moq: no
+
+# ── delivery: browsers pulling out ───────────────────────────────
+webrtc: yes
+webrtcAddress: :8889
+# The hub reverse-proxies /video/<path>/whep to here, so browsers only ever
+# talk to the hub's origin — no mixed content, no CORS, no second auth gate.
+webrtcAllowOrigins: ['*']
+webrtcTrustedProxies: []
+# ICE: on a LAN the host candidate is enough. Add a STUN server only if the
+# viewer and this box are ever on different networks; a drone GCS on the same
+# site does not need one and the lookup only adds startup latency.
+webrtcICEServers2: []
+webrtcHandshakeTimeout: 10s
+
+api: yes
+apiAddress: :9997
+
+# ── paths ────────────────────────────────────────────────────────
+# One path per camera, namespaced by device: <device-id>/<camera-id>.
+# Created on demand so a new aircraft needs no config change here — the
+# router declares its cameras to the hub and starts publishing.
+pathDefaults:
+  source: publisher
+  # Drop a stale publisher rather than refusing the new one: a companion that
+  # lost the link and reconnected must be able to reclaim its own path.
+  overridePublisher: yes
+  # Nothing is recorded here. Flight logs are the hub's job (JSONL per device
+  # per day); video retention is a separate decision nobody has made yet.
+  record: no
+
+paths:
+  all_others:

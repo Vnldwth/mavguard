@@ -53,6 +53,32 @@ services:
       retries: 3
       start_period: 10s
 
+  # Video. Only this container ever touches frames — see deploy/mediamtx.yml
+  # for why it isn't the hub's job. Companions push in on 8554; browsers pull
+  # out on 8889, reverse-proxied by the hub so everything stays same-origin
+  # behind the one Authentik gate.
+  mediamtx:
+    image: bluenviron/mediamtx:latest
+    container_name: mavguard-mediamtx
+    restart: unless-stopped
+    volumes:
+      - ./deploy/mediamtx.yml:/mediamtx.yml:ro
+    ports:
+      # Reachable from the aircraft over the Silvus link. 8889 is deliberately
+      # NOT published: browsers reach WebRTC through the hub, and publishing it
+      # would be a second, ungated way in.
+      - "8554:8554"
+      # WebRTC media is UDP and must reach the browser directly — only the
+      # signalling goes through the hub. This range is what makes that work.
+      - "8189:8189/udp"
+    networks: [mavnet]
+    # No healthcheck: the image is distroless — no shell, no wget, no curl —
+    # so nothing can run inside it to probe. A check that can never pass just
+    # parks the container at "unhealthy" forever, which teaches you to ignore
+    # health status on the containers where it does mean something.
+    # Liveness shows up where it matters instead: the hub's video endpoint
+    # 502s and the UI says the camera is unavailable.
+
 volumes:
   hub-state:
 

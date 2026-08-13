@@ -57,10 +57,12 @@ class DeviceSession:
     """Holds the link to one device and fans its stream out to subscribers."""
 
     def __init__(self, device: Device, device_log: DeviceLog,
-                 on_change: Callable[[str], Awaitable[None]] | None = None):
+                 on_change: Callable[[str], Awaitable[None]] | None = None,
+                 on_telemetry: Callable[[str, str, dict, dict, float], None] | None = None):
         self.device = device
         self._log = device_log
         self._on_change = on_change
+        self._on_telemetry = on_telemetry
 
         self.state = LinkState.IDLE
         self.connected_since: float | None = None
@@ -192,15 +194,25 @@ class DeviceSession:
         self._buffer.extend(data)
         now = self.last_rx
         vehicle_seen = False
+        summary = self.decoder.state.summary()
         for frame, msg_id in extract_frames(self._buffer):
             if msg_id in VEHICLE_MSG_IDS:
                 vehicle_seen = True
             for event in self.decoder.feed(frame, msg_id, now):
                 kind = event.pop("event")
                 self._log.write_event(kind, event, now)
+                if self._on_telemetry:
+                    self._on_telemetry(
+                        self.device.id, kind, event,
+                        self.decoder.state.summary(), now)
         if vehicle_seen:
             self.last_vehicle_rx = now
-        self._log.maybe_snapshot(self.decoder.state.summary(), now)
+            summary = self.decoder.state.summary()
+        if self._log.maybe_snapshot(summary, now):
+            if self._on_telemetry:
+                self._on_telemetry(
+                    self.device.id, "snapshot", {},
+                    summary, now)
 
     # ── outbound (browser → device) ──────────────────────────────
 
@@ -284,8 +296,9 @@ class AgentSession(DeviceSession):
     def __init__(self, device: Device, device_log: DeviceLog,
                  send: Callable[[bytes], Awaitable[bool]],
                  send_text: Callable[[dict], Awaitable[bool]] | None = None,
-                 on_change: Callable[[str], Awaitable[None]] | None = None):
-        super().__init__(device, device_log, on_change)
+                 on_change: Callable[[str], Awaitable[None]] | None = None,
+                 on_telemetry: Callable[[str, str, dict, dict, float], None] | None = None):
+        super().__init__(device, device_log, on_change, on_telemetry)
         self._send_upstream = send
         self._send_text = send_text
         self.has_authority = False

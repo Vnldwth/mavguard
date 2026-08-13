@@ -13,6 +13,7 @@ import logging
 import struct
 import time
 
+from mavguard.broker_log import BrokerLog
 from mavguard.client import Client
 from mavguard.config import MavguardConfig
 from mavguard.filtering import (
@@ -28,10 +29,12 @@ from mavguard.mavlink_util import (
     build_command_ack_v2,
     build_control_status_v2,
     build_heartbeat_v2,
+    build_request_data_stream_v2,
     build_statustext_v2,
     extract_frames,
     get_component_id,
     get_system_id,
+    STREAM_ALL,
 )
 from mavguard.ownership import ActionType, OwnershipEngine, Result
 from mavguard.protocol import ControlServer
@@ -95,6 +98,7 @@ class Broker:
         self._ctrl_to_client: dict[str, str] = {}
 
         self._ws_transport: WebSocketClientTransport | None = None if not HAS_WEBSOCKET else None
+        self._audit = BrokerLog(config.log)
         self._disconnect_timer: asyncio.TimerHandle | None = None
         self._request_timer: asyncio.TimerHandle | None = None
 
@@ -250,7 +254,14 @@ class Broker:
 
         await self._tak.start()
         asyncio.create_task(self._heartbeat_loop())
+        asyncio.create_task(self._request_streams())
 
+        self._audit.write("broker_start", {
+            "fc_transport": self._config.fc.transport,
+            "client_transports": self._config.clients.transports,
+            "security_tier": self._config.security.tier,
+            "default_role": self._config.protocol.default_role,
+        })
         log.info(
             "Broker started — FC: %s, clients: %s, security: %s",
             self._config.fc.transport,
@@ -272,6 +283,11 @@ class Broker:
             self._disconnect_timer.cancel()
         if self._request_timer:
             self._request_timer.cancel()
+        self._audit.write("broker_stop", {
+            "commands_forwarded": self._commands_forwarded,
+            "commands_denied": self._commands_denied,
+        })
+        self._audit.close()
         log.info(
             "Broker stopped — forwarded: %d, denied: %d",
             self._commands_forwarded,
@@ -306,6 +322,9 @@ class Broker:
             role=self._resolve_role(client_id),
         )
         self._client_buffers[client_id] = bytearray()
+        self._audit.client_event("client_connect", client_id=client_id,
+                                 role=self._clients[client_id].role.value,
+                                 transport=transport_type)
         log.info("Client registered: %s (role=%s)", client_id, self._clients[client_id].role.value)
 
         result = self._ownership.client_reconnected(client_id)
@@ -322,6 +341,7 @@ class Broker:
 
         result = self._ownership.client_disconnected(client_id)
         self._execute_actions(result)
+        self._audit.client_event("client_disconnect", client_id=client_id)
         log.info("Client unregistered: %s", client_id)
 
     def _on_client_data(self, client_id: str, data: bytes) -> None:
@@ -345,6 +365,9 @@ class Broker:
                 continue
 
             group = self._classify_frame(frame_bytes, msg_id)
+            mav_cmd = None
+            if msg_id in (COMMAND_LONG_ID, COMMAND_INT_ID):
+                mav_cmd = self._extract_command_field(frame_bytes, msg_id)
 
             if group == CommandGroup.PASSTHROUGH:
                 self._forward_to_fc(frame_bytes)
@@ -354,20 +377,38 @@ class Broker:
             if not role_allows(client.role, group):
                 self._deny_command(client_id, frame_bytes, msg_id, "role")
                 self._commands_denied += 1
+                self._audit.command(client_id=client_id,
+                                    role=client.role.value,
+                                    msg_id=msg_id, group=group.value,
+                                    allowed=False, reason="role",
+                                    mav_cmd=mav_cmd)
                 continue
 
             # Gate 2: Ownership check (payload bypasses when configured)
             if group == CommandGroup.PAYLOAD and self._config.protocol.payload_bypass_ownership:
                 self._forward_to_fc(frame_bytes)
                 self._commands_forwarded += 1
+                self._audit.command(client_id=client_id,
+                                    role=client.role.value,
+                                    msg_id=msg_id, group=group.value,
+                                    allowed=True, mav_cmd=mav_cmd)
                 continue
 
             if self._ownership.check_command(client_id):
                 self._forward_to_fc(frame_bytes)
                 self._commands_forwarded += 1
+                self._audit.command(client_id=client_id,
+                                    role=client.role.value,
+                                    msg_id=msg_id, group=group.value,
+                                    allowed=True, mav_cmd=mav_cmd)
             else:
                 self._deny_command(client_id, frame_bytes, msg_id, "ownership")
                 self._commands_denied += 1
+                self._audit.command(client_id=client_id,
+                                    role=client.role.value,
+                                    msg_id=msg_id, group=group.value,
+                                    allowed=False, reason="ownership",
+                                    mav_cmd=mav_cmd)
 
     def _handle_change_operator_control(self, client_id: str, frame_bytes: bytes) -> None:
         """Handle MAVLink CHANGE_OPERATOR_CONTROL (msg 5).
@@ -619,12 +660,16 @@ class Broker:
             else:
                 client.role = self._resolve_role(client_id)
 
+        resolved_role = client.role.value if client else self._default_role.value
+        self._audit.client_event("identify", client_id=client_id,
+                                 role=resolved_role,
+                                 name=msg.get("name", ""))
         return {
             "op": "ack",
             "ref": "identify",
             "result": "ok",
             "client_id": client_id,
-            "role": client.role.value if client else self._default_role.value,
+            "role": resolved_role,
         }
 
     def _handle_claim(self, ctrl_id: str) -> dict:
@@ -749,7 +794,11 @@ class Broker:
         if not target:
             return {"op": "ack", "ref": "set_role", "result": "error", "reason": "client not found"}
 
+        prev_role = target.role.value
         target.role = new_role
+        self._audit.client_event("role_change", client_id=target_id,
+                                 role=new_role.value,
+                                 extra={"prev_role": prev_role, "by": ctrl_id})
         log.info("Role changed: %s → %s (by %s)", target_id, new_role.value, ctrl_id)
         return {"op": "ack", "ref": "set_role", "result": "ok", "client_id": target_id, "role": new_role.value}
 
@@ -772,6 +821,12 @@ class Broker:
     # ── Action executor ──────────────────────────────────────────────
 
     def _execute_actions(self, result: Result) -> None:
+        for action in result.actions:
+            if action.type in (ActionType.NOTIFY_ALL, ActionType.NOTIFY_CLIENT):
+                event = action.data.get("event")
+                if event:
+                    self._audit.ownership(event, action.data)
+
         loop = asyncio.get_event_loop()
         for action in result.actions:
             if action.type == ActionType.NOTIFY_CLIENT and action.client_id:
@@ -825,12 +880,17 @@ class Broker:
 
     def _on_disconnect_timeout(self, client_id: str) -> None:
         log.info("Owner disconnect timeout: %s", client_id)
+        self._audit.ownership("disconnect_timeout", {"client": client_id})
         result = self._ownership.disconnect_timeout_fired(client_id)
         self._execute_actions(result)
         self._inject_statustext("MAVGUARD: control released (timeout)")
 
     def _on_request_timeout(self) -> None:
         log.info("Transfer request timed out")
+        self._audit.ownership("request_timeout", {
+            "owner": self._ownership.owner_id,
+            "requester": self._ownership.requester_id,
+        })
         requester = self._ownership.requester_id
         if requester:
             result = self._ownership.deny_transfer(self._ownership.owner_id or "")
@@ -867,6 +927,39 @@ class Broker:
                 await asyncio.sleep(1.0 / max(self._config.notifications.control_status_hz, 0.1))
         except asyncio.CancelledError:
             pass
+
+    async def _request_streams(self) -> None:
+        """Ask the FC to stream telemetry, and keep asking.
+
+        Repeated on purpose: the request is a fire-and-forget message on a
+        lossy link, an autopilot that reboots forgets it, and a radio that
+        drops for 30s comes back streaming nothing. Re-asking every
+        `stream_request_interval_s` costs a handful of bytes a minute and
+        removes a whole class of "connected but blank" reports.
+        """
+        cfg = self._config.fc
+        rate = getattr(cfg, "stream_rate_hz", 4)
+        interval = getattr(cfg, "stream_request_interval_s", 15.0)
+        if rate <= 0:
+            return
+        try:
+            while True:
+                if self._fc:
+                    frame = build_request_data_stream_v2(
+                        system_id=self._config.system_id,
+                        component_id=self._config.component_id,
+                        target_system=0,      # broadcast: we don't know the
+                        target_component=0,   # sysid until the first heartbeat
+                        stream_id=STREAM_ALL,
+                        rate_hz=rate,
+                        seq=self._next_seq(),
+                    )
+                    await self._fc.write(frame)
+                await asyncio.sleep(interval)
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            log.exception("stream request loop stopped")
 
     def _next_seq(self) -> int:
         self._seq = (self._seq + 1) % 256

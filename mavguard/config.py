@@ -19,6 +19,13 @@ class FcConfig:
     port: str = "/dev/ttyAMA0"
     baud: int = 57600
     host: str = "127.0.0.1"
+    # Telemetry the broker asks the autopilot to send. 4 Hz is the usual GCS
+    # default and fits comfortably in a 57.6k radio link alongside commands;
+    # drop it on a congested Silvus link that is also carrying video. 0
+    # disables the request entirely, for a link where something else (a GCS,
+    # or non-zero SRn_* params) is already driving the streams.
+    stream_rate_hz: int = 4
+    stream_request_interval_s: float = 15.0
 
 
 @dataclass
@@ -127,6 +134,13 @@ class TakConfig:
 
 
 @dataclass
+class BrokerLogConfig:
+    enabled: bool = True
+    directory: str = "/var/lib/mavguard/logs"
+    retention_days: int = 90
+
+
+@dataclass
 class SimConfig:
     """Built-in fake flight controller, for running without a vehicle.
 
@@ -164,6 +178,7 @@ class MavguardConfig:
     roles: RoleMappingConfig = field(default_factory=RoleMappingConfig)
     tak: TakConfig = field(default_factory=TakConfig)
     sim: SimConfig = field(default_factory=SimConfig)
+    log: BrokerLogConfig = field(default_factory=BrokerLogConfig)
 
 
 def _merge_dataclass(cls, data: dict):
@@ -201,6 +216,7 @@ def load_config(path: Path) -> MavguardConfig:
     roles_data = raw.get("roles", {})
     tak_data = raw.get("tak", {})
     sim_data = raw.get("sim", {})
+    log_data = raw.get("log", {})
 
     fc = FcConfig(**{k: v for k, v in fc_data.items() if k in FcConfig.__dataclass_fields__})
 
@@ -230,6 +246,7 @@ def load_config(path: Path) -> MavguardConfig:
     roles = RoleMappingConfig(**{k: v for k, v in roles_data.items() if k in RoleMappingConfig.__dataclass_fields__})
     tak = TakConfig(**{k: v for k, v in tak_data.items() if k in TakConfig.__dataclass_fields__}) if tak_data else TakConfig()
     sim = SimConfig(**{k: v for k, v in sim_data.items() if k in SimConfig.__dataclass_fields__}) if sim_data else SimConfig()
+    broker_log = BrokerLogConfig(**{k: v for k, v in log_data.items() if k in BrokerLogConfig.__dataclass_fields__}) if log_data else BrokerLogConfig()
 
     return MavguardConfig(
         system_id=top.get("system_id", 1),
@@ -244,4 +261,5 @@ def load_config(path: Path) -> MavguardConfig:
         roles=roles,
         tak=tak,
         sim=sim,
+        log=broker_log,
     )

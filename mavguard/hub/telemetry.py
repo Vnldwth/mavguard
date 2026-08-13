@@ -76,16 +76,23 @@ class VehicleState:
         return asdict(self)
 
     def summary(self) -> dict:
-        """The compact shape the roster renders."""
+        """The compact shape the roster renders and the flight log snapshots."""
         return {
             "armed": self.armed,
             "mode": self.mode,
             "battery_pct": self.battery_pct,
+            "battery_mv": self.battery_mv,
             "satellites": self.satellites,
             "fix_type": self.fix_type,
             "lat": self.lat,
             "lon": self.lon,
+            "alt_msl": self.alt_msl,
             "alt_agl": self.alt_agl,
+            "heading": self.heading,
+            "groundspeed": self.groundspeed,
+            "climb": self.climb,
+            "roll": self.roll,
+            "pitch": self.pitch,
         }
 
 
