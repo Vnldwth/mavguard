@@ -784,6 +784,13 @@ async function fetchDiscovery() {
 
 async function completeLoginIfReturning() {
   const params = new URLSearchParams(location.search);
+  const err = params.get('error');
+  if (err) {
+    const desc = params.get('error_description') || err;
+    history.replaceState({}, '', location.origin + '/');
+    showGateError(desc);
+    return false;
+  }
   const code = params.get('code');
   if (!code) return false;
 
