@@ -268,7 +268,9 @@ class Hub:
         page = UI_DIR / "flights.html"
         if not page.is_file():
             return web.Response(text="Flight review UI not found", status=404)
-        return web.FileResponse(page)
+        resp = web.FileResponse(page)
+        resp.headers["Cache-Control"] = "no-store"
+        return resp
 
     async def _api_mode(self, request: web.Request) -> web.Response:
         """The UI hits this on load to decide whether to show the roster."""

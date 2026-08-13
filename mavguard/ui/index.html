@@ -240,9 +240,10 @@ html,body{height:100%;font-family:var(--font);background:var(--bg);color:var(--t
 .sim-note{font-size:10px;color:var(--text3);line-height:1.4;margin-top:8px}
 
 .auth-gate{position:fixed;inset:0;z-index:200;background:var(--bg);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px}
-.auth-gate .gate-title{font-size:22px;font-weight:700;letter-spacing:1px;color:var(--text)}
-.auth-gate .gate-title span{font-weight:400;font-size:14px;color:var(--text3);margin-left:6px}
-.auth-gate .gate-msg{font-size:13px;color:var(--text3)}
+.auth-gate .gate-logo{font-size:22px;font-weight:700;letter-spacing:1px;color:var(--text)}
+.auth-gate .gate-logo span{font-weight:400;font-size:14px;color:var(--text3);margin-left:6px}
+.auth-gate .gate-sub{font-size:13px;color:var(--text3)}
+.auth-gate .gate-err{font-size:12px;color:var(--red);max-width:380px;text-align:center}
 .auth-gate .ctrl-btn{padding:10px 32px;font-size:14px}
 
 /* Responsive */
@@ -255,11 +256,11 @@ html,body{height:100%;font-family:var(--font);background:var(--bg);color:var(--t
 </style>
 </head>
 <body>
-<div class="auth-gate" id="auth-gate">
-  <div class="gate-title">MAVGUARD<span>hub</span></div>
-  <div class="gate-msg" id="gate-msg">Connecting...</div>
-  <button class="ctrl-btn primary" id="gate-btn" onclick="beginLogin()" hidden>Sign in</button>
-  <div id="gate-error" style="font-size:12px;color:var(--red);margin-top:8px;max-width:380px;text-align:center"></div>
+<div class="auth-gate" id="auth-gate" hidden>
+  <div class="gate-logo">MAVGUARD<span>hub</span></div>
+  <div class="gate-sub">Sign in to continue</div>
+  <button class="ctrl-btn primary" onclick="beginLogin()">Sign in</button>
+  <div class="gate-err" id="gate-err"></div>
 </div>
 <div class="app">
   <header class="header">
@@ -736,23 +737,9 @@ function identityFromTokens(tokens, fallbackRefresh) {
   };
 }
 
-function showGateError(msg) {
-  const el = document.getElementById('gate-error');
-  if (el) el.textContent = msg;
-  const m = document.getElementById('gate-msg');
-  if (m) m.textContent = 'Sign-in failed';
-  document.getElementById('gate-btn').hidden = false;
-  logEvent(msg, 'denied');
-}
-
-function setGateStatus(msg) {
-  const m = document.getElementById('gate-msg');
-  if (m) m.textContent = msg;
-}
-
 async function beginLogin() {
   if (!authConfig.issuer || !authConfig.client_id) {
-    showGateError('Login unavailable: no identity provider configured');
+    logEvent('Login unavailable: broker sent no issuer', 'denied');
     return;
   }
   const verifier = randomVerifier();
@@ -785,37 +772,42 @@ async function fetchDiscovery() {
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
     return await r.json();
   } catch (e) {
-    showGateError(`Identity provider unreachable: ${e.message}`);
+    logEvent(`Identity provider unreachable: ${e.message}`, 'denied');
     return null;
   }
 }
 
+function gateError(msg) {
+  const el = document.getElementById('gate-err');
+  if (el) el.textContent = msg;
+  logEvent(msg, 'denied');
+}
+
 async function completeLoginIfReturning() {
   const params = new URLSearchParams(location.search);
+
   const err = params.get('error');
   if (err) {
-    const desc = params.get('error_description') || err;
     history.replaceState({}, '', location.origin + '/');
-    showGateError(desc);
+    gateError(params.get('error_description') || err);
     return false;
   }
+
   const code = params.get('code');
   if (!code) return false;
 
-  setGateStatus('Completing sign-in...');
   const pending = JSON.parse(sessionStorage.getItem(PKCE_KEY) || 'null');
   sessionStorage.removeItem(PKCE_KEY);
   history.replaceState({}, '', location.origin + (pending?.from || '/'));
 
-  if (!pending) { showGateError('Login state missing — try again'); return false; }
+  if (!pending) { gateError('Login state lost — try again'); return false; }
   if (params.get('state') !== pending.state) {
-    showGateError('Login state mismatch — try again');
+    gateError('Login state mismatch — try again');
     return false;
   }
 
-  setGateStatus('Exchanging token...');
   const discovery = await fetchDiscovery();
-  if (!discovery) return false;
+  if (!discovery) { gateError('Cannot reach identity provider'); return false; }
 
   try {
     const r = await fetch(discovery.token_endpoint, {
@@ -831,23 +823,19 @@ async function completeLoginIfReturning() {
     });
     if (!r.ok) {
       const body = await r.text().catch(() => '');
-      throw new Error(`token endpoint ${r.status}: ${body.slice(0, 200)}`);
+      throw new Error(`HTTP ${r.status}: ${body.slice(0, 200)}`);
     }
     const tokens = await r.json();
     identity = identityFromTokens(tokens, '');
     saveIdentity(identity);
     scheduleRenewal();
     if (!identity.refresh_token) {
-      // Authentik only issues one when offline_access is both requested and
-      // permitted by the provider's scope mapping. Without it the session
-      // ends hard at token expiry, so say so rather than letting the user
-      // rediscover it as a surprise logout.
-      logEvent('No refresh token issued — grant offline_access to stay signed in', 'denied');
+      logEvent('No refresh token — grant offline_access to stay signed in', 'denied');
     }
     logEvent(`Signed in as ${identity.name}`, 'claim');
     return true;
   } catch (e) {
-    showGateError(`Sign-in failed: ${e.message}`);
+    gateError(`Sign-in failed: ${e.message}`);
     return false;
   }
 }
@@ -1001,15 +989,12 @@ function renderIdentity() {
   const gate = document.getElementById('auth-gate');
   if (!authConfig.required) { el.hidden = true; gate.hidden = true; return; }
   el.hidden = false;
+  gate.hidden = !!identity;
 
   if (!identity) {
-    gate.hidden = false;
-    document.getElementById('gate-msg').textContent = 'Sign in to continue';
-    document.getElementById('gate-btn').hidden = false;
     el.innerHTML = `<button class="ctrl-btn primary" onclick="beginLogin()">Sign in</button>`;
     return;
   }
-  gate.hidden = true;
   const mins = Math.max(0, Math.round((identity.expires_at - Date.now() / 1000) / 60));
   el.innerHTML = `<div class="ident">
       <span class="ident-name">${esc(identity.name)}</span>
@@ -2630,7 +2615,10 @@ setTileLayer(tileLayer);
 
 // Decide whether we're talking to a hub or a single broker, then wire up
 // accordingly. Everything else keys off that.
-detectMode().catch(e => showGateError('Init failed: ' + e.message));
+detectMode().catch(e => {
+  document.getElementById('auth-gate').hidden = false;
+  gateError('Failed to initialize: ' + e.message);
+});
 </script>
 </body>
 </html>
