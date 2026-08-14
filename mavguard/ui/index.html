@@ -20,7 +20,7 @@
 html,body{height:100%;font-family:var(--font);background:var(--bg);color:var(--text);overflow:hidden}
 
 /* Layout */
-.app{display:grid;grid-template-rows:48px 1fr;grid-template-columns:320px 1fr 300px;height:100vh}
+.app{display:grid;grid-template-rows:48px minmax(0,1fr);grid-template-columns:320px minmax(0,1fr) 300px;height:100vh}
 .header{grid-column:1/-1;background:var(--surface);border-bottom:1px solid var(--border);display:flex;align-items:center;padding:0 16px;gap:16px}
 .telem-panel{grid-row:2;grid-column:1;background:var(--surface);border-right:1px solid var(--border);overflow-y:auto;padding:12px}
 .map-area{grid-row:2;grid-column:2;position:relative;background:#0d1117}
@@ -66,8 +66,13 @@ html,body{height:100%;font-family:var(--font);background:var(--bg);color:var(--t
 .tile-status{position:absolute;top:40px;right:10px;font-family:var(--mono);font-size:10px;color:var(--text3);background:rgba(17,24,39,0.85);padding:2px 6px;border-radius:3px}
 .tile-status:empty{display:none}
 
-/* Map */
-.map-canvas{width:100%;height:100%;background:#0d1117;touch-action:none;
+/* Map.
+   The canvas is absolutely positioned so its size can never feed back into
+   layout: drawMap sizes the canvas from its parent's rect, and an in-flow
+   (inline) canvas adds baseline space below itself, growing the parent a few
+   px on every redraw — which renders as the map slowly crawling north. */
+.map-canvas{position:absolute;inset:0;display:block;width:100%;height:100%;
+  background:#0d1117;touch-action:none;
   user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
 .map-overlay{position:absolute;bottom:12px;left:12px;background:rgba(17,24,39,0.9);border:1px solid var(--border);border-radius:6px;padding:8px 12px;font-family:var(--mono);font-size:11px;color:var(--text2);backdrop-filter:blur(8px)}
 
@@ -2344,11 +2349,14 @@ function metresPerPixel(lat, z) {
 }
 
 function drawMap() {
+  // Size the bitmap from the parent, never the element: the canvas is
+  // absolutely positioned, so writing style.width/height here would be the
+  // start of the grow-a-little-every-frame layout feedback loop again.
   const rect = mapCanvas.parentElement.getBoundingClientRect();
-  mapCanvas.width = rect.width * devicePixelRatio;
-  mapCanvas.height = rect.height * devicePixelRatio;
-  mapCanvas.style.width = rect.width + 'px';
-  mapCanvas.style.height = rect.height + 'px';
+  const bw = Math.round(rect.width * devicePixelRatio);
+  const bh = Math.round(rect.height * devicePixelRatio);
+  if (mapCanvas.width !== bw) mapCanvas.width = bw;
+  if (mapCanvas.height !== bh) mapCanvas.height = bh;
   mapCtx.setTransform(devicePixelRatio, 0, 0, devicePixelRatio, 0, 0);
 
   const w = rect.width, h = rect.height;
@@ -2594,10 +2602,15 @@ mapCanvas.addEventListener('touchcancel', cancelPress);
 // Suppress the OS menu so a long press is ours.
 mapCanvas.addEventListener('contextmenu', e => e.preventDefault());
 
-// Map zoom
+// Map zoom. Scale by the wheel delta rather than stepping a fixed amount per
+// event: a trackpad emits dozens of small-delta events per gesture where a
+// mouse wheel emits a few ~100px ones, so a fixed step makes trackpads fly.
+// Pinch arrives as wheel-with-ctrlKey and gets a gentler factor.
 mapCanvas.addEventListener('wheel', e => {
   e.preventDefault();
-  mapZoom = Math.max(10, Math.min(22, mapZoom + (e.deltaY > 0 ? -0.5 : 0.5)));
+  const px = e.deltaY * (e.deltaMode === 1 ? 20 : e.deltaMode === 2 ? 400 : 1);
+  const factor = e.ctrlKey ? 0.008 : 0.0035;
+  mapZoom = Math.max(10, Math.min(22, mapZoom - px * factor));
   drawMap();
 }, {passive: false});
 

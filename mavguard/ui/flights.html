@@ -50,7 +50,10 @@ html,body{height:100%;font-family:var(--font);background:var(--bg);color:var(--t
 .empty-note{font-size:11px;color:var(--text3);text-align:center;padding:20px 8px;line-height:1.5}
 
 /* Map */
-.map-canvas{width:100%;height:100%;background:#0d1117;touch-action:none;user-select:none;-webkit-user-select:none}
+/* Absolutely positioned so canvas size never feeds back into layout — an
+   in-flow canvas grows its parent a few px per redraw (baseline space) and
+   the map slowly crawls north. */
+.map-canvas{position:absolute;inset:0;display:block;width:100%;height:100%;background:#0d1117;touch-action:none;user-select:none;-webkit-user-select:none}
 .layer-switch{position:absolute;top:10px;right:10px;display:flex;gap:0;background:rgba(17,24,39,0.9);border:1px solid var(--border);border-radius:5px;overflow:hidden;backdrop-filter:blur(8px)}
 .layer-btn{font-family:var(--font);font-size:10px;font-weight:600;padding:5px 9px;background:transparent;border:none;border-right:1px solid var(--border);color:var(--text3);cursor:pointer}
 .layer-btn:last-child{border-right:none}
@@ -645,10 +648,10 @@ function fitTrackBounds() {
 
 function drawMap() {
   const rect = mapCanvas.parentElement.getBoundingClientRect();
-  mapCanvas.width = rect.width * devicePixelRatio;
-  mapCanvas.height = rect.height * devicePixelRatio;
-  mapCanvas.style.width = rect.width + 'px';
-  mapCanvas.style.height = rect.height + 'px';
+  const bw = Math.round(rect.width * devicePixelRatio);
+  const bh = Math.round(rect.height * devicePixelRatio);
+  if (mapCanvas.width !== bw) mapCanvas.width = bw;
+  if (mapCanvas.height !== bh) mapCanvas.height = bh;
   mapCtx.setTransform(devicePixelRatio, 0, 0, devicePixelRatio, 0, 0);
 
   const w = rect.width, h = rect.height;
@@ -785,9 +788,13 @@ window.addEventListener('mousemove', e => {
 
 window.addEventListener('mouseup', () => { isDragging = false; });
 
+// Scale by wheel delta, not a fixed step per event — trackpads emit dozens
+// of small-delta events per gesture. Pinch arrives as wheel-with-ctrlKey.
 mapCanvas.addEventListener('wheel', e => {
   e.preventDefault();
-  mapZoom = Math.max(2, Math.min(22, mapZoom + (e.deltaY > 0 ? -0.5 : 0.5)));
+  const px = e.deltaY * (e.deltaMode === 1 ? 20 : e.deltaMode === 2 ? 400 : 1);
+  const factor = e.ctrlKey ? 0.008 : 0.0035;
+  mapZoom = Math.max(2, Math.min(22, mapZoom - px * factor));
   drawMap();
 }, {passive: false});
 
