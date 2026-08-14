@@ -239,7 +239,11 @@ html,body{height:100%;font-family:var(--font);background:var(--bg);color:var(--t
 .sim-row .ctrl-btn{flex:1;padding:8px}
 .sim-note{font-size:10px;color:var(--text3);line-height:1.4;margin-top:8px}
 
-.auth-gate{position:fixed;inset:0;z-index:200;background:var(--bg);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px}
+/* display:flex would override the UA's [hidden]{display:none} — the gate
+   must only lay out when it's actually shown, or it can never be dismissed. */
+.auth-gate{position:fixed;inset:0;z-index:200;background:var(--bg);flex-direction:column;align-items:center;justify-content:center;gap:16px}
+.auth-gate:not([hidden]){display:flex}
+.auth-gate[hidden]{display:none}
 .auth-gate .gate-logo{font-size:22px;font-weight:700;letter-spacing:1px;color:var(--text)}
 .auth-gate .gate-logo span{font-weight:400;font-size:14px;color:var(--text3);margin-left:6px}
 .auth-gate .gate-sub{font-size:13px;color:var(--text3)}
