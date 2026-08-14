@@ -752,7 +752,7 @@ async function beginLogin() {
   const params = new URLSearchParams({
     response_type: 'code',
     client_id: authConfig.client_id,
-    redirect_uri: location.origin + '/',
+    redirect_uri: location.origin + '/auth/callback',
     scope: (authConfig.scopes ||
             ['openid', 'profile', 'email', 'groups', 'offline_access']).join(' '),
     state,
@@ -782,6 +782,9 @@ function gateError(msg) {
 
 async function completeLoginIfReturning() {
   const params = new URLSearchParams(location.search);
+  console.log('[auth] completeLoginIfReturning path=' + location.pathname +
+    ' code=' + !!params.get('code') + ' state=' + !!params.get('state') +
+    ' search=' + location.search.slice(0, 120));
 
   const err = params.get('error');
   if (err) {
@@ -809,7 +812,7 @@ async function completeLoginIfReturning() {
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({
         code,
-        redirect_uri: location.origin + '/',
+        redirect_uri: location.origin + '/auth/callback',
         code_verifier: pending.verifier,
       }),
     });
@@ -1032,6 +1035,8 @@ async function detectMode() {
 
   appMode = mode;
   identity = loadIdentity();
+  console.log('[auth] detectMode: required=' + authConfig.required +
+    ' path=' + location.pathname + ' hasCode=' + !!new URLSearchParams(location.search).get('code'));
   if (authConfig.required) {
     if (await completeLoginIfReturning()) { /* token now in hand */ }
   }

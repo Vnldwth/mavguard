@@ -140,6 +140,7 @@ class Hub:
         self._app.router.add_get("/", self._serve_ui)
         self._app.router.add_get("/flights", self._serve_flights)
         self._app.router.add_get("/api/mode", self._api_mode)
+        self._app.router.add_get("/auth/callback", self._serve_ui)
         self._app.router.add_post("/api/auth/token", self._api_auth_token)
         self._app.router.add_get("/api/devices/{device_id}/log", self._api_log)
         self._app.router.add_get("/api/flights", self._api_flights)
