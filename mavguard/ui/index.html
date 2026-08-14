@@ -806,18 +806,13 @@ async function completeLoginIfReturning() {
     return false;
   }
 
-  const discovery = await fetchDiscovery();
-  if (!discovery) { gateError('Cannot reach identity provider'); return false; }
-
   try {
-    const r = await fetch(discovery.token_endpoint, {
+    const r = await fetch('/api/auth/token', {
       method: 'POST',
-      headers: {'Content-Type': 'application/x-www-form-urlencoded'},
-      body: new URLSearchParams({
-        grant_type: 'authorization_code',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
         code,
         redirect_uri: `${location.origin}/auth/callback`,
-        client_id: authConfig.client_id,
         code_verifier: pending.verifier,
       }),
     });

@@ -140,8 +140,8 @@ class Hub:
         self._app.router.add_get("/", self._serve_ui)
         self._app.router.add_get("/flights", self._serve_flights)
         self._app.router.add_get("/api/mode", self._api_mode)
-        # The OAuth provider redirects back here; the page finishes the flow.
         self._app.router.add_get("/auth/callback", self._serve_ui)
+        self._app.router.add_post("/api/auth/token", self._api_auth_token)
         self._app.router.add_get("/api/devices/{device_id}/log", self._api_log)
         self._app.router.add_get("/api/flights", self._api_flights)
         self._app.router.add_get("/api/flights/{flight_id}", self._api_flight)
@@ -280,6 +280,53 @@ class Hub:
             "allow_device_edit": self._config.allow_device_edit,
             "auth": self._config.auth.to_dict(),
         })
+
+    async def _api_auth_token(self, request: web.Request) -> web.Response:
+        """Server-side OIDC token exchange — avoids browser CORS issues."""
+        auth = self._config.auth
+        if not auth.required or not auth.issuer:
+            return web.json_response({"error": "auth not configured"}, status=400)
+
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"error": "invalid request"}, status=400)
+
+        code = body.get("code", "")
+        code_verifier = body.get("code_verifier", "")
+        redirect_uri = body.get("redirect_uri", "")
+        if not code or not code_verifier or not redirect_uri:
+            return web.json_response({"error": "missing fields"}, status=400)
+
+        http = await self._ensure_http()
+        issuer = auth.issuer.rstrip("/")
+        try:
+            disc_url = f"{issuer}/.well-known/openid-configuration"
+            async with http.get(disc_url) as dr:
+                if dr.status != 200:
+                    return web.json_response(
+                        {"error": f"discovery failed: {dr.status}"}, status=502)
+                disc = await dr.json()
+
+            token_url = disc["token_endpoint"]
+            async with http.post(token_url, data={
+                "grant_type": "authorization_code",
+                "code": code,
+                "redirect_uri": redirect_uri,
+                "client_id": auth.client_id,
+                "code_verifier": code_verifier,
+            }) as tr:
+                result = await tr.json()
+                if tr.status != 200:
+                    log.warning("Token exchange failed: %s %s",
+                                tr.status, result)
+                    return web.json_response(result, status=tr.status)
+                return web.json_response(result)
+
+        except Exception as exc:
+            log.exception("Token exchange error")
+            return web.json_response(
+                {"error": str(exc)}, status=502)
 
     async def _api_log(self, request: web.Request) -> web.StreamResponse:
         device_id = request.match_info["device_id"]
