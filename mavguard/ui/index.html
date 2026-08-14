@@ -752,10 +752,7 @@ async function beginLogin() {
   const params = new URLSearchParams({
     response_type: 'code',
     client_id: authConfig.client_id,
-    redirect_uri: `${location.origin}/auth/callback`,
-    // offline_access is what makes Authentik issue a refresh token; without
-    // it the session ends hard when the access token expires and the user
-    // is bounced through a full redirect mid-session.
+    redirect_uri: location.origin + '/',
     scope: (authConfig.scopes ||
             ['openid', 'profile', 'email', 'groups', 'offline_access']).join(' '),
     state,
@@ -812,7 +809,7 @@ async function completeLoginIfReturning() {
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({
         code,
-        redirect_uri: `${location.origin}/auth/callback`,
+        redirect_uri: location.origin + '/',
         code_verifier: pending.verifier,
       }),
     });
@@ -844,9 +841,6 @@ async function completeLoginIfReturning() {
 // Viewing is not gated on ownership — video follows telemetry's rule, that
 // everyone connected can watch. Ownership governs what reaches the aircraft.
 
-// Absolute against the origin, never relative: after the OIDC redirect the
-// page's path is /auth/callback, and a relative fetch would resolve to
-// /auth/api/... and 404. That bug already cost an afternoon once.
 function apiBase() { return location.origin; }
 
 let videoCameras = [];
@@ -1027,9 +1021,6 @@ let allowDeviceEdit = true;
 async function detectMode() {
   let mode = 'direct';
   try {
-    // Root-absolute: after the OIDC redirect the page is at /auth/callback,
-    // and a relative 'api/mode' would resolve to /auth/api/mode and 404 —
-    // which silently drops the UI into direct mode and hides the device list.
     const r = await fetch('/api/mode', {cache: 'no-store'});
     if (r.ok) {
       const info = await r.json();
