@@ -796,8 +796,15 @@ async function completeLoginIfReturning() {
   const code = params.get('code');
   if (!code) return false;
 
-  const pending = JSON.parse(sessionStorage.getItem(PKCE_KEY) || 'null');
-  sessionStorage.removeItem(PKCE_KEY);
+  let pending;
+  try {
+    pending = JSON.parse(sessionStorage.getItem(PKCE_KEY) || 'null');
+    sessionStorage.removeItem(PKCE_KEY);
+  } catch (e) {
+    console.error('[auth] sessionStorage error:', e);
+    gateError('Storage access denied — try again');
+    return false;
+  }
   console.log('[auth] pending:', pending ? 'found' : 'MISSING',
     'hasVerifier:', !!(pending && pending.verifier));
   history.replaceState({}, '', location.origin + (pending?.from || '/'));
