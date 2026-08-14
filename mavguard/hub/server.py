@@ -298,7 +298,7 @@ class Hub:
         if not code or not code_verifier or not redirect_uri:
             return web.json_response({"error": "missing fields"}, status=400)
 
-        http = await self._ensure_http()
+        http = self._ensure_http()
         issuer = auth.issuer.rstrip("/")
         try:
             disc_url = f"{issuer}/.well-known/openid-configuration"
