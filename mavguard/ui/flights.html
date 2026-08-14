@@ -798,16 +798,34 @@ mapCanvas.addEventListener('wheel', e => {
   drawMap();
 }, {passive: false});
 
-// Touch pan
-let touchStart = null, touchCenterLat = 0, touchCenterLon = 0;
+// Touch: one finger pans, two fingers pinch-zoom. In Web Mercator doubling
+// the finger distance is exactly +1 zoom level. When a pinch finger lifts,
+// the pan re-anchors on the remaining finger so the map doesn't jump.
+let touchStart = null, touchCenterLat = 0, touchCenterLon = 0, pinch = null;
+function touchDist(e) {
+  const [a, b] = e.touches;
+  return Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY) || 1;
+}
+function anchorPan(t) {
+  touchStart = {x: t.clientX, y: t.clientY};
+  touchCenterLat = mapCenterLat;
+  touchCenterLon = mapCenterLon;
+}
 mapCanvas.addEventListener('touchstart', e => {
-  if (e.touches.length === 1) {
-    touchStart = {x: e.touches[0].clientX, y: e.touches[0].clientY};
-    touchCenterLat = mapCenterLat;
-    touchCenterLon = mapCenterLon;
+  if (e.touches.length >= 2) {
+    touchStart = null;
+    pinch = {dist: touchDist(e), zoom: mapZoom};
+  } else if (e.touches.length === 1) {
+    anchorPan(e.touches[0]);
   }
 }, {passive: true});
 mapCanvas.addEventListener('touchmove', e => {
+  if (pinch && e.touches.length >= 2) {
+    mapZoom = Math.max(2, Math.min(22,
+      pinch.zoom + Math.log2(touchDist(e) / pinch.dist)));
+    drawMap();
+    return;
+  }
   if (!touchStart || e.touches.length !== 1) return;
   const dx = e.touches[0].clientX - touchStart.x;
   const dy = e.touches[0].clientY - touchStart.y;
@@ -816,7 +834,12 @@ mapCanvas.addEventListener('touchmove', e => {
   mapCenterLat = worldYToLat(latToWorldY(touchCenterLat, z) - dy, z);
   drawMap();
 }, {passive: true});
-mapCanvas.addEventListener('touchend', () => { touchStart = null; });
+mapCanvas.addEventListener('touchend', e => {
+  if (e.touches.length < 2) pinch = null;
+  if (e.touches.length === 1) anchorPan(e.touches[0]);
+  else if (e.touches.length === 0) touchStart = null;
+});
+mapCanvas.addEventListener('touchcancel', () => { pinch = null; touchStart = null; });
 
 // Keyboard: arrow keys for timeline
 document.addEventListener('keydown', e => {

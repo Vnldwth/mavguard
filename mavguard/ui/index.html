@@ -2594,11 +2594,37 @@ mapCanvas.addEventListener('mousedown', beginPress);
 mapCanvas.addEventListener('mousemove', movePress);
 mapCanvas.addEventListener('mouseup', cancelPress);
 mapCanvas.addEventListener('mouseleave', cancelPress);
-mapCanvas.addEventListener('touchstart', e => { e.preventDefault(); beginPress(e); },
-                           {passive: false});
-mapCanvas.addEventListener('touchmove', movePress, {passive: true});
-mapCanvas.addEventListener('touchend', cancelPress);
-mapCanvas.addEventListener('touchcancel', cancelPress);
+// Two fingers = pinch zoom; one finger = long-press. A second finger landing
+// mid-press cancels the press — you're zooming, not placing a waypoint.
+// In Web Mercator doubling the finger distance is exactly +1 zoom level.
+let pinch = null;
+function touchDist(e) {
+  const [a, b] = e.touches;
+  return Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY) || 1;
+}
+mapCanvas.addEventListener('touchstart', e => {
+  e.preventDefault();
+  if (e.touches.length >= 2) {
+    cancelPress();
+    pinch = {dist: touchDist(e), zoom: mapZoom};
+  } else {
+    beginPress(e);
+  }
+}, {passive: false});
+mapCanvas.addEventListener('touchmove', e => {
+  if (pinch && e.touches.length >= 2) {
+    mapZoom = Math.max(10, Math.min(22,
+      pinch.zoom + Math.log2(touchDist(e) / pinch.dist)));
+    drawMap();
+    return;
+  }
+  movePress(e);
+}, {passive: true});
+mapCanvas.addEventListener('touchend', e => {
+  if (e.touches.length < 2) pinch = null;
+  cancelPress();
+});
+mapCanvas.addEventListener('touchcancel', () => { pinch = null; cancelPress(); });
 // Suppress the OS menu so a long press is ours.
 mapCanvas.addEventListener('contextmenu', e => e.preventDefault());
 
