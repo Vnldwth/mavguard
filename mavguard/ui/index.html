@@ -798,14 +798,18 @@ async function completeLoginIfReturning() {
 
   const pending = JSON.parse(sessionStorage.getItem(PKCE_KEY) || 'null');
   sessionStorage.removeItem(PKCE_KEY);
+  console.log('[auth] pending:', pending ? 'found' : 'MISSING',
+    'hasVerifier:', !!(pending && pending.verifier));
   history.replaceState({}, '', location.origin + (pending?.from || '/'));
 
   if (!pending) { gateError('Login state lost — try again'); return false; }
   if (params.get('state') !== pending.state) {
-    gateError('Login state mismatch — try again');
+    gateError('Login state mismatch — try again (expected=' +
+      pending.state.slice(0,8) + ' got=' + (params.get('state')||'').slice(0,8) + ')');
     return false;
   }
 
+  console.log('[auth] exchanging code via /api/auth/token ...');
   try {
     const r = await fetch('/api/auth/token', {
       method: 'POST',
@@ -816,11 +820,13 @@ async function completeLoginIfReturning() {
         code_verifier: pending.verifier,
       }),
     });
+    console.log('[auth] token response:', r.status);
     if (!r.ok) {
       const body = await r.text().catch(() => '');
       throw new Error(`HTTP ${r.status}: ${body.slice(0, 200)}`);
     }
     const tokens = await r.json();
+    console.log('[auth] tokens received, has id_token:', !!tokens.id_token);
     identity = identityFromTokens(tokens, '');
     saveIdentity(identity);
     scheduleRenewal();
@@ -830,6 +836,7 @@ async function completeLoginIfReturning() {
     logEvent(`Signed in as ${identity.name}`, 'claim');
     return true;
   } catch (e) {
+    console.error('[auth] exchange failed:', e);
     gateError(`Sign-in failed: ${e.message}`);
     return false;
   }
