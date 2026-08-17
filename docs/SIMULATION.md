@@ -86,7 +86,7 @@ Then point any mavguard at it:
 ```toml
 [fc]
 transport = "tcp"
-host = "192.0.2.50"
+host = "10.0.0.50"
 port = 5762
 ```
 
@@ -163,11 +163,11 @@ everyone a pilot. Under `minimal` security, roles come from the config:
 default_role = "observer"
 
 [roles]
-pilots = ["tcp-192.0.2.30:*", "webui-alice"]
-payload_ops = ["tcp-192.0.2.31:*"]
+pilots = ["tcp-10.0.0.30:*", "webui-alice"]
+payload_ops = ["tcp-10.0.0.31:*"]
 ```
 
-Under `oidc` security, roles come from Authentik group membership instead and
+Under `oidc` security, roles come from IdP group membership instead and
 this block is ignored — which is what the deployed instance at
 `mavguard.example.com` uses.
 
@@ -212,12 +212,12 @@ they're the acceptance test rather than "telemetry appears."
 
 ### Devices on different networks
 
-Nothing above requires a flat LAN. On this homelab the broker sits behind
-Pangolin, so remote devices reach the web UI at `mavguard.example.com`
-through the Authentik SSO gate, and roles come from group membership rather
-than IP. For raw TCP/UDP clients across networks, either use Tailscale (the
-`192.0.2.0/24` subnet route makes broker IPs work unchanged) or add a
-Pangolin raw-TCP resource per port.
+Nothing above requires a flat LAN. If the broker sits behind a reverse proxy,
+remote devices reach the web UI at the proxy's URL
+through the SSO gate, and roles come from group membership rather
+than IP. For raw TCP/UDP clients across networks, either use a VPN (a
+`10.0.0.0/24` subnet route makes broker IPs work unchanged) or add a
+reverse-proxy raw-TCP resource per port.
 
 ---
 

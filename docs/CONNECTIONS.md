@@ -54,7 +54,7 @@ standard port, which is what you want behind a reverse proxy.
 
 A browser cannot connect a secure page to an insecure address. A page loaded
 from `https://mavguard.example.com` is forbidden from opening
-`ws://192.0.2.61:5780` to a drone on the LAN — the browser blocks it
+`ws://10.0.0.20:5780` to a drone on the LAN — the browser blocks it
 outright, no prompt, no override. Same rule that stops a bank page from
 loading something unencrypted.
 

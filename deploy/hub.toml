@@ -9,8 +9,8 @@ registry_file = "/var/lib/mavguard-hub/devices.json"
 status_interval_s = 2.0
 prune_interval_s = 3600.0
 
-# The hub has no authentication of its own — it sits behind the Pangolin /
-# Authentik gate. Anyone who clears that gate can add devices and command
+# The hub has no authentication of its own — it sits behind a reverse proxy /
+# IdP gate. Anyone who clears that gate can add devices and command
 # aircraft. Set false for a shared read-only view.
 allow_device_edit = true
 
@@ -27,7 +27,7 @@ max_read_lines = 5000
 [auth]
 required = true
 issuer = "https://auth.example.com/application/o/mavguard/"
-client_id = "25fQzlYswB0Ch3LwtWSLcmYW4EpT1ZZwXTOPofoy"
+client_id = "your-oidc-client-id"
 scopes = ["openid", "profile", "email", "groups"]
 
 # Map imagery. Best-effort: the hub fetches tiles on demand and keeps them,
@@ -51,12 +51,12 @@ timeout_s = 10.0
 # metadata. The token needs write access to the bucket.
 #
 # Disabled by default — enable in the deployed config with the write token
-# from the flight-data CT.
+# from the InfluxDB host.
 [influxdb]
 enabled = false
-url = "http://192.0.2.145:8086"
+url = "http://10.0.0.60:8086"
 token = ""
-org = "homelab"
+org = "default"
 bucket = "flights"
 flush_interval_s = 2.0
 batch_size = 500
@@ -81,6 +81,6 @@ enabled = true
 # container 127.0.0.1 is the container's own loopback.
 mediamtx_url = "http://mediamtx:8889"
 # Handed to routers at registration — this is what a companion pushes to, so
-# it must be reachable from the aircraft across the Silvus link. Replace the
+# it must be reachable from the aircraft across the mesh radio link. Replace the
 # host with the ground station's address on that network.
-publish_url = "rtsp://192.0.2.102:8554"
+publish_url = "rtsp://10.0.0.1:8554"

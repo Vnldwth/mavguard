@@ -27,7 +27,7 @@ Item {
     id: root
     anchors.fill: parent
 
-    property string mavguardHost: "192.0.2.1"
+    property string mavguardHost: "10.0.0.1"
     property int    mavguardPort: 5780
     property bool   isConnected: false
     property string ownershipStatus: "unowned"

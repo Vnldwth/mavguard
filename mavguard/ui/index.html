@@ -664,7 +664,7 @@ function decodeJwt(token) {
 // The identity lives in localStorage, not sessionStorage: sessionStorage is
 // scoped to one tab and discarded when it closes, so opening the UI in a
 // second tab — or reopening the browser — meant a full redirect through
-// Authentik every time even though the Authentik session was still valid.
+// the IdP every time even though the IdP session was still valid.
 // The PKCE verifier stays in sessionStorage, where per-tab-and-discard is
 // exactly what you want for a single-use secret.
 function loadIdentity() {
@@ -727,7 +727,7 @@ async function renewIdentity() {
     return true;
   } catch (e) {
     // Don't sign the user out on a transient failure — a dropped link should
-    // not evict a session that Authentik still considers valid.
+    // not evict a session that the IdP still considers valid.
     logEvent(`Session renewal failed: ${e.message}`, 'denied');
     scheduleRenewal();
     return false;
@@ -1463,13 +1463,29 @@ function openDeviceDialog(id) {
     <div class="field"><label for="d-name">Name</label>
       <input type="text" id="d-name" value="${dev ? esc(dev.name) : ''}" placeholder="Bench A — Cube Orange"></div>
     <div class="field"><label for="d-host">Host</label>
-      <input type="text" id="d-host" value="${dev ? esc(dev.host) : ''}" placeholder="192.0.2.61"></div>
+      <input type="text" id="d-host" value="${dev ? esc(dev.host) : ''}" placeholder="10.0.0.20"></div>
     <div class="field"><label for="d-port">MAVLink</label>
       <input type="number" id="d-port" value="${dev ? dev.port : 5760}"></div>
     <div class="field"><label for="d-cport">Control</label>
       <input type="number" id="d-cport" value="${dev ? dev.control_port : 5790}"></div>
     <div class="field"><label for="d-notes">Notes</label>
       <input type="text" id="d-notes" value="${dev ? esc(dev.notes || '') : ''}" placeholder="optional"></div>
+    <div style="border-top:1px solid var(--border);margin:12px 0 8px;padding-top:10px">
+      <div style="font-size:11px;color:var(--text3);text-transform:uppercase;letter-spacing:0.5px;margin-bottom:8px">Policy</div>
+      <div class="field"><label for="d-role">Default role</label>
+        <select id="d-role" style="flex:1;background:var(--bg2);color:var(--text1);border:1px solid var(--border);border-radius:4px;padding:4px 6px;font-size:12px">
+          <option value=""${!dev || !dev.default_role ? ' selected' : ''}>Broker default</option>
+          <option value="observer"${dev && dev.default_role === 'observer' ? ' selected' : ''}>Observer</option>
+          <option value="pilot"${dev && dev.default_role === 'pilot' ? ' selected' : ''}>Pilot</option>
+          <option value="payload-op"${dev && dev.default_role === 'payload-op' ? ' selected' : ''}>Payload op</option>
+        </select></div>
+      <div class="field"><label for="d-pri">Priority</label>
+        <input type="number" id="d-pri" value="${dev ? dev.claim_priority || 0 : 0}" min="0" max="100" style="width:60px"></div>
+      <div class="field"><label for="d-pilots">Pilots</label>
+        <input type="text" id="d-pilots" value="${dev ? esc((dev.allowed_pilots || []).join(', ')) : ''}" placeholder="groups or user IDs, comma-separated"></div>
+      <div class="field"><label for="d-payops">Payload ops</label>
+        <input type="text" id="d-payops" value="${dev ? esc((dev.allowed_payload_ops || []).join(', ')) : ''}" placeholder="groups or user IDs, comma-separated"></div>
+    </div>
     <div class="modal-error" id="d-error"></div>
     <div class="modal-actions">
       <button class="ctrl-btn primary" id="d-save">${dev ? 'Save' : 'Add'}</button>
@@ -1478,18 +1494,25 @@ function openDeviceDialog(id) {
     </div>
     <div class="modal-hint">Ports are the ones on the device's mavguard:
       its TCP client port (default 5760) and control channel (default 5790).
-      The hub dials out to these — your browser never connects directly.</div>
+      The hub dials out to these — your browser never connects directly.
+      Policy overrides the aircraft's local broker config — leave blank to
+      use whatever the companion is configured with.</div>
   </div>`;
   document.body.appendChild(backdrop);
 
   const val = id2 => document.getElementById(id2).value.trim();
   backdrop.querySelector('#d-cancel').onclick = () => backdrop.remove();
   backdrop.querySelector('#d-save').onclick = () => {
+    const splitList = s => s ? s.split(',').map(x => x.trim()).filter(Boolean) : [];
     const payload = {
       name: val('d-name'), host: val('d-host'),
       port: parseInt(val('d-port'), 10) || 5760,
       control_port: parseInt(val('d-cport'), 10) || 5790,
       notes: val('d-notes'),
+      default_role: val('d-role'),
+      claim_priority: parseInt(val('d-pri'), 10) || 0,
+      allowed_pilots: splitList(val('d-pilots')),
+      allowed_payload_ops: splitList(val('d-payops')),
     };
     if (!payload.name || !payload.host) {
       document.getElementById('d-error').textContent = 'Name and host are required.';

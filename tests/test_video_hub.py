@@ -205,7 +205,7 @@ class TestWhepProxy:
     @pytest.mark.asyncio
     async def test_does_not_forward_the_hub_session_cookie(
             self, video_hub_config, fake_mediamtx):
-        """MediaMTX has no use for the Authentik session and should never see
+        """MediaMTX has no use for the IdP session and should never see
         it — proxying is not a reason to widen a credential's blast radius."""
         video_hub_config.video.mediamtx_url = \
             f"http://127.0.0.1:{fake_mediamtx['port']}"

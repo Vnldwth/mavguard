@@ -9,7 +9,7 @@
 # Companions PUSH to us (RTSP over TCP, outbound from the aircraft) and
 # browsers PULL via WebRTC/WHEP. Both directions are outbound-initiated from
 # the side behind NAT, which is the only arrangement that survives a field
-# network or a Silvus mesh with no inbound route.
+# network or a mesh radio link with no inbound route.
 
 logLevel: info
 logDestinations: [stdout]

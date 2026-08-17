@@ -65,6 +65,15 @@ class Device:
     # themselves never traverse this process, only the description of where
     # to find them. See mavguard/video.py for the encoding contract.
     cameras: list[dict] = field(default_factory=list)
+
+    # ── per-device policy (manageable from the web panel) ────────
+    # Pushed to the aircraft's broker on registration; empty/zero means
+    # "use whatever the broker's own config says".
+    default_role: str = ""
+    claim_priority: int = 0
+    allowed_pilots: list[str] = field(default_factory=list)
+    allowed_payload_ops: list[str] = field(default_factory=list)
+
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
 
@@ -109,6 +118,19 @@ class Device:
         if self.transport == "websocket":
             return f"ws://{self.host}:{self.port}"
         return f"tcp://{self.host}:{self.port}"
+
+    def policy(self) -> dict:
+        """The subset of device config that gets pushed to the aircraft."""
+        p: dict = {}
+        if self.default_role:
+            p["default_role"] = self.default_role
+        if self.claim_priority:
+            p["claim_priority"] = self.claim_priority
+        if self.allowed_pilots:
+            p["allowed_pilots"] = list(self.allowed_pilots)
+        if self.allowed_payload_ops:
+            p["allowed_payload_ops"] = list(self.allowed_payload_ops)
+        return p
 
     def to_dict(self) -> dict:
         return asdict(self)

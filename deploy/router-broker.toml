@@ -18,7 +18,7 @@ tier = "oidc"
 
 [security.oidc]
 issuer = "https://auth.example.com/application/o/mavguard/"
-client_id = "25fQzlYswB0Ch3LwtWSLcmYW4EpT1ZZwXTOPofoy"
+client_id = "your-oidc-client-id"
 scopes = ["openid", "profile", "email", "groups"]
 pilot_groups = ["mavguard-pilots"]
 payload_op_groups = ["mavguard-payload-ops"]

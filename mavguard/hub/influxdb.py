@@ -24,7 +24,7 @@ class InfluxConfig:
     enabled: bool = False
     url: str = "http://localhost:8086"
     token: str = ""
-    org: str = "homelab"
+    org: str = "default"
     bucket: str = "flights"
     flush_interval_s: float = 2.0
     batch_size: int = 500

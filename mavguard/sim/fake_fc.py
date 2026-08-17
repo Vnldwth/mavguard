@@ -1000,7 +1000,7 @@ def main() -> None:
     p.add_argument("--port", type=int, default=5762)
     p.add_argument("--bind", default="0.0.0.0")
     p.add_argument("--lat", type=float, default=33.4445,
-               help="home latitude (default: Richard T. Steed Memorial Park, San Clemente CA)")
+               help="home latitude (default simulation location)")
     p.add_argument("--lon", type=float, default=-117.5843)
     p.add_argument("--alt", type=float, default=50.0)
     p.add_argument("--pattern", choices=list(PATTERNS), default="circle")

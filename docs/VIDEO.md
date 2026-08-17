@@ -1,13 +1,13 @@
 # Video
 
 Multiple cameras per aircraft, encoded on the companion computer, carried over
-Silvus, watched in the same browser tab as the telemetry.
+mesh radio, watched in the same browser tab as the telemetry.
 
 ## Shape
 
 ```
 camera ─┐
-camera ─┼→ companion (ffmpeg, one per camera) ─→ Silvus mesh ─→ MediaMTX ─→ browser
+camera ─┼→ companion (ffmpeg, one per camera) ─→ mesh radio ─→ MediaMTX ─→ browser
 camera ─┘         mavguard-router                   RTSP/TCP    (sidecar)    WebRTC
                         │                                          ▲
                         └──── MAVLink ────→ mavguard-hub ──────────┘
@@ -26,9 +26,9 @@ behind NAT, which is the only arrangement that survives a field network or a
 mesh with no inbound route. It also means one firewall story for video and
 MAVLink instead of two.
 
-**Signalling goes through the hub anyway.** The page is HTTPS behind Pangolin;
+**Signalling goes through the hub anyway.** The page is HTTPS behind a reverse proxy;
 a `fetch` to a plain-HTTP MediaMTX on the LAN is mixed content and the browser
-refuses it. Proxying also puts video behind the existing Authentik gate rather
+refuses it. Proxying also puts video behind the existing IdP gate rather
 than inventing a second one. Media itself still flows peer-to-peer.
 
 **Viewing is not gated on ownership.** Video follows telemetry's rule — everyone
@@ -71,7 +71,7 @@ MediaMTX is a compose sidecar. `deploy/hub.toml`:
 enabled = true
 mediamtx_url = "http://mediamtx:8889"     # service name — inside a container,
                                           # 127.0.0.1 is the container's own
-publish_url = "rtsp://192.0.2.102:8554" # what the aircraft pushes to
+publish_url = "rtsp://10.0.0.1:8554"      # what the aircraft pushes to
 ```
 
 `8554` (ingest) and `8189/udp` (WebRTC media) are published. **8889 deliberately
@@ -94,7 +94,7 @@ mavguard-router \
   --source serial:/dev/ttyUSB0@57600 \
   --camera name=Nose,source=/dev/video0,bitrate=2500,size=1280x720,fps=30 \
   --camera name=Thermal,source=/dev/video1,bitrate=800,size=640x480,fps=9 \
-  --camera name=Gimbal,source=rtsp://198.51.100.50:554/stream,copy
+  --camera name=Gimbal,source=rtsp://10.0.1.50:554/stream,copy
 ```
 
 `copy` is passthrough — no re-encode, lowest latency. Only valid if that camera
@@ -112,7 +112,7 @@ ground shouldn't burn CPU encoding frames nobody can watch. Each is supervised
 with the same backoff ladder as the MAVLink source, and its stderr is drained,
 because an undrained 64 KB pipe buffer is a hang with no error at all.
 
-### Silvus notes
+### Mesh radio notes
 
 - The radio doesn't encode. It's IP transport; the companion is the encoder.
 - Set video DSCP below MAVLink's so QoS sheds the right thing first.
@@ -123,7 +123,7 @@ because an undrained 64 KB pipe buffer is a hang with no error at all.
 
 ## Verified
 
-Against the live deployment on the monitor VM, with a contract-compliant
+Against the live deployment on the server, with a contract-compliant
 publisher standing in for a companion:
 
 - MediaMTX accepted the stream — `stream is available and online, 1 track (H264)`
@@ -135,12 +135,12 @@ publisher standing in for a companion:
 - A camera that isn't publishing returns a clean 404 with a readable reason,
   not a hang
 - Cookies and `Authorization` are stripped before forwarding — MediaMTX has no
-  use for the Authentik session and should never see it
+  use for the IdP session and should never see it
 
 ## Not done
 
 - **The hub still has no authentication of its own** and `allow_device_edit =
-  true`. Video inherits that: anyone past the Pangolin gate can watch any camera.
+  true`. Video inherits that: anyone past the reverse proxy gate can watch any camera.
 - **`[agents] tokens` is still empty** — any router that reaches the hub can
   register a vehicle, and now also publish video paths under its name.
 - No recording. Flight logs are the hub's job; video retention is a separate

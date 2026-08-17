@@ -7,7 +7,7 @@ datasources:
     url: http://influxdb:8086
     jsonData:
       version: Flux
-      organization: homelab
+      organization: default
       defaultBucket: flights
     secureJsonData:
       token: ${INFLUXDB_GRAFANA_TOKEN}

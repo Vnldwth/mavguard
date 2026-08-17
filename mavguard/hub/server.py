@@ -43,6 +43,11 @@ log = logging.getLogger(__name__)
 
 UI_DIR = Path(__file__).resolve().parent.parent / "ui"
 
+_DEVICE_FIELDS = (
+    "name", "host", "port", "control_port", "transport", "enabled", "notes",
+    "default_role", "claim_priority", "allowed_pilots", "allowed_payload_ops",
+)
+
 
 @dataclass
 class AuthInfo:
@@ -80,7 +85,7 @@ class VideoConfig:
     # Reachable from the hub process (compose service name, not localhost —
     # inside a container 127.0.0.1 is the container's own loopback).
     mediamtx_url: str = "http://mediamtx:8889"
-    # Reachable from the aircraft's companion computer over the Silvus link.
+    # Reachable from the aircraft's companion computer over the radio link.
     publish_url: str = "rtsp://mediamtx:8554"
 
     def to_dict(self) -> dict:
@@ -95,7 +100,7 @@ class HubConfig:
     status_interval_s: float = 2.0
     prune_interval_s: float = 3600.0
     # Off by default: the hub has no auth of its own and expects to sit behind
-    # the Pangolin/Authentik gate. Turning this on exposes device CRUD to
+    # the reverse proxy / IdP gate. Turning this on exposes device CRUD to
     # anyone who can reach it.
     allow_device_edit: bool = True
     log: LogConfig = field(default_factory=LogConfig)
@@ -139,6 +144,7 @@ class Hub:
     def _setup_routes(self) -> None:
         self._app.router.add_get("/", self._serve_ui)
         self._app.router.add_get("/flights", self._serve_flights)
+        self._app.router.add_get("/deck", self._serve_deck)
         self._app.router.add_get("/api/mode", self._api_mode)
         self._app.router.add_get("/auth/callback", self._serve_ui)
         self._app.router.add_post("/api/auth/token", self._api_auth_token)
@@ -268,6 +274,14 @@ class Hub:
         page = UI_DIR / "flights.html"
         if not page.is_file():
             return web.Response(text="Flight review UI not found", status=404)
+        resp = web.FileResponse(page)
+        resp.headers["Cache-Control"] = "no-store"
+        return resp
+
+    async def _serve_deck(self, request: web.Request) -> web.StreamResponse:
+        page = UI_DIR / "deck.html"
+        if not page.is_file():
+            return web.Response(text="Deck UI not found", status=404)
         resp = web.FileResponse(page)
         resp.headers["Cache-Control"] = "no-store"
         return resp
@@ -577,8 +591,7 @@ class Hub:
             try:
                 device = self._registry.add(**{
                     k: msg[k] for k in
-                    ("name", "host", "port", "control_port", "transport",
-                     "enabled", "notes") if k in msg})
+                    _DEVICE_FIELDS if k in msg})
             except (ValueError, TypeError) as e:
                 return self._ack(op, "error", str(e))
             await self._ensure_session(device.id)
@@ -590,14 +603,20 @@ class Hub:
                 return self._ack(op, "denied", "device editing is disabled")
             device_id = msg.get("device_id", "")
             try:
+                old_device = self._registry.get(device_id)
+                old_policy = old_device.policy() if old_device else {}
                 self._registry.update(device_id, **{
                     k: msg[k] for k in
-                    ("name", "host", "port", "control_port", "transport",
-                     "enabled", "notes") if k in msg})
+                    _DEVICE_FIELDS if k in msg})
             except KeyError:
                 return self._ack(op, "error", "unknown device")
             except (ValueError, TypeError) as e:
                 return self._ack(op, "error", str(e))
+            # Push policy changes to connected agents live.
+            device = self._registry.get(device_id)
+            new_policy = device.policy() if device else {}
+            if new_policy != old_policy:
+                await self._push_policy(device_id, new_policy)
             # Reconnect so host/port edits take effect immediately.
             await self._drop_session(device_id)
             await self._ensure_session(device_id)
@@ -639,6 +658,16 @@ class Hub:
             }
 
         return self._ack(op or "?", "error", f"unknown op: {op}")
+
+    async def _push_policy(self, device_id: str, policy: dict) -> None:
+        """Push updated policy to a connected agent session."""
+        session = self._sessions.get(device_id)
+        if session is None or not hasattr(session, "send_text"):
+            return
+        await session.send_text({
+            "op": "config_update", "policy": policy,
+        })
+        log.info("Pushed policy update to agent %s", device_id)
 
     @staticmethod
     def _ack(ref: str, result: str, reason: str = "", **extra) -> dict:
@@ -789,6 +818,9 @@ class Hub:
                         device.id)
         reply = {"op": "registered", "device_id": device.id,
                  "command_relay": has_authority}
+        policy = device.policy()
+        if policy:
+            reply["policy"] = policy
         if self._config.video.enabled:
             # The aircraft asks the ground where to publish rather than
             # carrying ground topology in its own config — so moving the

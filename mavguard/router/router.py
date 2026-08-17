@@ -278,6 +278,10 @@ class Router:
                         "hub": self._config.hub_url,
                         "device_id": reply.get("device_id", ""),
                     })
+                    policy = reply.get("policy")
+                    if policy and self._broker:
+                        self._broker.apply_policy(policy)
+                        log.info("Applied hub policy on registration")
                     await self._start_video(reply)
                     if not reply.get("command_relay"):
                         log.warning(
@@ -380,6 +384,10 @@ class Router:
         if op == "control" and self._control:
             await self._control.handle(msg.get("ctrl_id") or "",
                                        msg.get("msg") or {})
+        elif op == "config_update" and self._broker:
+            policy = msg.get("policy") or {}
+            self._broker.apply_policy(policy)
+            log.info("Applied live policy update from hub")
         elif op == "client_open" and self._clients:
             self._clients.client_opened(msg.get("client_id", ""))
         elif op == "client_close" and self._clients:

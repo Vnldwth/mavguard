@@ -130,3 +130,44 @@ class TestCommandGroupToGateMapping:
 
     def test_heartbeat_is_passthrough(self):
         assert get_command_group(0) == CommandGroup.PASSTHROUGH
+
+
+class TestApplyPolicy:
+    """Broker.apply_policy() hot-applies hub overrides without a restart."""
+
+    def _broker(self, **overrides):
+        from mavguard.config import MavguardConfig
+        from mavguard.broker import Broker
+        cfg = MavguardConfig()
+        cfg.security.tier = "minimal"
+        cfg.protocol.default_role = overrides.get("default_role", "pilot")
+        return Broker(cfg)
+
+    def test_changes_default_role(self):
+        b = self._broker(default_role="pilot")
+        assert b._default_role == Role.PILOT
+        b.apply_policy({"default_role": "observer"})
+        assert b._default_role == Role.OBSERVER
+
+    def test_sets_allowed_pilots(self):
+        b = self._broker()
+        assert b._pilot_ids == set()
+        b.apply_policy({"allowed_pilots": ["alice", "bob"]})
+        assert b._pilot_ids == {"alice", "bob"}
+
+    def test_sets_allowed_payload_ops(self):
+        b = self._broker()
+        b.apply_policy({"allowed_payload_ops": ["cam-op"]})
+        assert b._payload_op_ids == {"cam-op"}
+
+    def test_ignores_unknown_role(self):
+        b = self._broker(default_role="pilot")
+        b.apply_policy({"default_role": "superadmin"})
+        assert b._default_role == Role.PILOT
+
+    def test_partial_policy_leaves_other_fields(self):
+        b = self._broker()
+        b.apply_policy({"allowed_pilots": ["alice"]})
+        b.apply_policy({"default_role": "observer"})
+        assert b._pilot_ids == {"alice"}
+        assert b._default_role == Role.OBSERVER

@@ -20,7 +20,7 @@ status_interval_s = 2.0
 prune_interval_s = 3600.0
 
 # Whether browsers may add/edit/remove devices. The hub has NO authentication
-# of its own — it expects to sit behind the Pangolin/Authentik gate. Set this
+# of its own — it expects to sit behind a reverse proxy / IdP gate. Set this
 # false for a shared read-only view.
 allow_device_edit = true
 

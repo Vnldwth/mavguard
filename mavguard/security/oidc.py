@@ -65,7 +65,7 @@ def discover(issuer: str, timeout: int = DISCOVERY_TIMEOUT) -> dict | None:
     Two things must come from here rather than be guessed:
 
     `jwks_uri` — providers disagree on the path. Keycloak serves
-    `{issuer}/protocol/openid-connect/certs`, Authentik `{issuer}jwks/`.
+    `{issuer}/protocol/openid-connect/certs`, others serve `{issuer}jwks/`.
 
     `issuer` — the exact string the provider stamps into the `iss` claim,
     trailing slash and all. Normalising it locally (say, rstrip("/")) makes

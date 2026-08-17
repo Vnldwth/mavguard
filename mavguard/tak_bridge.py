@@ -29,7 +29,7 @@ log = logging.getLogger(__name__)
 @dataclass
 class TakConfig:
     enabled: bool = False
-    server_host: str = "192.0.2.103"
+    server_host: str = "10.0.0.50"
     server_port: int = 8089
     protocol: str = "tcp"  # tcp or udp
     callsign: str = "MAVGUARD-1"

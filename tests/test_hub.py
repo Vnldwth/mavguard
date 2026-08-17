@@ -897,6 +897,125 @@ class TestHubServer:
             await hub.stop()
 
 
+class TestDevicePolicy:
+    """Policy fields on Device: storage, serialisation, push to agents."""
+
+    def test_policy_defaults_empty(self):
+        d = Device(id="a", name="A", host="h")
+        assert d.policy() == {}
+
+    def test_policy_returns_nonempty_fields(self):
+        d = Device(id="a", name="A", host="h", attach="agent",
+                   default_role="observer", claim_priority=5,
+                   allowed_pilots=["mavguard-pilots"])
+        p = d.policy()
+        assert p == {"default_role": "observer", "claim_priority": 5,
+                     "allowed_pilots": ["mavguard-pilots"]}
+        assert "allowed_payload_ops" not in p
+
+    def test_policy_fields_persist(self, tmp_path):
+        path = tmp_path / "devices.json"
+        r1 = DeviceRegistry(path)
+        r1.add(name="Field", host="", attach="agent",
+               default_role="observer",
+               allowed_pilots=["alice", "bob"],
+               claim_priority=3)
+        r2 = DeviceRegistry(path)
+        dev = r2.get("field")
+        assert dev.default_role == "observer"
+        assert dev.allowed_pilots == ["alice", "bob"]
+        assert dev.claim_priority == 3
+
+    def test_update_policy_fields(self, registry):
+        registry.add(name="Bench", host="10.0.0.5")
+        registry.update("bench", default_role="pilot",
+                        allowed_pilots=["group-a"])
+        dev = registry.get("bench")
+        assert dev.default_role == "pilot"
+        assert dev.allowed_pilots == ["group-a"]
+
+    @pytest.mark.asyncio
+    async def test_update_device_pushes_policy_to_agent(self, hub_config,
+                                                         unused_tcp_port):
+        """When policy fields change on a connected agent, the hub pushes
+        a config_update op down the agent WebSocket."""
+        from mavguard.hub.server import Hub
+
+        hub = Hub(hub_config)
+        await hub.start()
+        try:
+            base = f"http://127.0.0.1:{hub_config.port}"
+            async with aiohttp.ClientSession() as http:
+                # Connect an agent
+                async with http.ws_connect(f"{base}/agent") as agent_ws:
+                    await agent_ws.send_json({
+                        "op": "register", "name": "PolicyTest",
+                        "capabilities": ["authority"]})
+                    reg = await asyncio.wait_for(
+                        agent_ws.receive_json(), timeout=5)
+                    assert reg["op"] == "registered"
+                    device_id = reg["device_id"]
+
+                    # Update policy from the hub panel
+                    async with http.ws_connect(f"{base}/hub") as panel_ws:
+                        await panel_ws.receive_json()  # roster
+                        await panel_ws.send_json({
+                            "op": "update_device",
+                            "device_id": device_id,
+                            "default_role": "observer",
+                            "allowed_pilots": ["alice"],
+                        })
+                        # Panel gets an ack
+                        for _ in range(6):
+                            msg = await asyncio.wait_for(
+                                panel_ws.receive_json(), timeout=5)
+                            if msg.get("op") == "ack":
+                                assert msg["result"] == "ok"
+                                break
+
+                    # Agent should receive the config_update
+                    got_update = False
+                    for _ in range(10):
+                        msg = await asyncio.wait_for(
+                            agent_ws.receive_json(), timeout=5)
+                        if msg.get("op") == "config_update":
+                            assert msg["policy"]["default_role"] == "observer"
+                            assert msg["policy"]["allowed_pilots"] == ["alice"]
+                            got_update = True
+                            break
+                    assert got_update
+        finally:
+            await hub.stop()
+
+    @pytest.mark.asyncio
+    async def test_agent_registration_includes_policy(self, hub_config):
+        """If a device already has policy set, the registration reply
+        includes it so the router can apply it immediately."""
+        from mavguard.hub.server import Hub
+
+        hub = Hub(hub_config)
+        # Pre-create a device with policy, marked as agent
+        hub._registry.add(name="Preset", host="", attach="agent",
+                          default_role="pilot",
+                          allowed_pilots=["ops-team"])
+        await hub.start()
+        try:
+            base = f"http://127.0.0.1:{hub_config.port}"
+            async with aiohttp.ClientSession() as http:
+                async with http.ws_connect(f"{base}/agent") as ws:
+                    await ws.send_json({
+                        "op": "register", "name": "Preset",
+                        "agent_id": "preset",
+                        "capabilities": ["authority"]})
+                    reg = await asyncio.wait_for(
+                        ws.receive_json(), timeout=5)
+                    assert reg["op"] == "registered"
+                    assert reg["policy"]["default_role"] == "pilot"
+                    assert reg["policy"]["allowed_pilots"] == ["ops-team"]
+        finally:
+            await hub.stop()
+
+
 class TestNonVehicleHeartbeats:
     """A HEARTBEAT does not imply an aircraft.
 

@@ -21,7 +21,7 @@ class FcConfig:
     host: str = "127.0.0.1"
     # Telemetry the broker asks the autopilot to send. 4 Hz is the usual GCS
     # default and fits comfortably in a 57.6k radio link alongside commands;
-    # drop it on a congested Silvus link that is also carrying video. 0
+    # drop it on a congested radio link that is also carrying video. 0
     # disables the request entirely, for a link where something else (a GCS,
     # or non-zero SRn_* params) is already driving the streams.
     stream_rate_hz: int = 4
@@ -123,7 +123,7 @@ class RoleMappingConfig:
 @dataclass
 class TakConfig:
     enabled: bool = False
-    server_host: str = "192.0.2.103"
+    server_host: str = "10.0.0.50"
     server_port: int = 8089
     protocol: str = "tcp"
     callsign: str = "MAVGUARD-1"
@@ -155,7 +155,7 @@ class SimConfig:
     allow_remote_control: bool = True
     bind: str = "127.0.0.1"
     port: int = 5762
-    # Richard T. Steed Memorial Park, San Clemente CA — open playing fields, a plausible flying site.
+    # Default simulation location.
     lat: float = 33.4445
     lon: float = -117.5843
     alt: float = 50.0

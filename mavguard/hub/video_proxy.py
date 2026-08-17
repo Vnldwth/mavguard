@@ -8,10 +8,10 @@ MAVLink relay the hub exists to protect.
 What the hub *does* carry is the WebRTC handshake — a couple of KB of SDP per
 viewer, once. It has to, for three reasons that all point the same way:
 
-  * The page is served over HTTPS through Pangolin. A `fetch` to a plain-HTTP
+  * The page is served over HTTPS through the reverse proxy. A `fetch` to a plain-HTTP
     MediaMTX on the LAN is mixed content and the browser refuses it.
   * Cross-origin means CORS preflight and a second thing to misconfigure.
-  * MediaMTX has no notion of Authentik. Proxying through the hub puts video
+  * MediaMTX has no notion of the identity provider. Proxying through the hub puts video
     behind the same gate as everything else instead of inventing a second one.
 
 So: signalling through here, media peer-to-peer straight from MediaMTX. That

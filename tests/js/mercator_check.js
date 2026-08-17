@@ -34,7 +34,7 @@ for (const [lat, lon] of pts) {
   }
 }
 
-// Known tile: San Clemente park at z=16 should land in a specific tile.
+// Known tile: default simulation location at z=16 should land in a specific tile.
 const z = 16, lat = 33.4445, lon = -117.5843;
 const tx = Math.floor(M.lonToWorldX(lon, z) / 256);
 const ty = Math.floor(M.latToWorldY(lat, z) / 256);

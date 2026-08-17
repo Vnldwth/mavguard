@@ -1,4 +1,4 @@
-# Mavguard broker + hub, as deployed on the monitor VM.
+# Mavguard broker + hub.
 #
 #   docker compose up -d --build
 #
@@ -56,7 +56,7 @@ services:
   # Video. Only this container ever touches frames — see deploy/mediamtx.yml
   # for why it isn't the hub's job. Companions push in on 8554; browsers pull
   # out on 8889, reverse-proxied by the hub so everything stays same-origin
-  # behind the one Authentik gate.
+  # behind the one IdP gate.
   mediamtx:
     image: bluenviron/mediamtx:latest
     container_name: mavguard-mediamtx
@@ -64,7 +64,7 @@ services:
     volumes:
       - ./deploy/mediamtx.yml:/mediamtx.yml:ro
     ports:
-      # Reachable from the aircraft over the Silvus link. 8889 is deliberately
+      # Reachable from the aircraft over the mesh radio link. 8889 is deliberately
       # NOT published: browsers reach WebRTC through the hub, and publishing it
       # would be a second, ungated way in.
       - "8554:8554"

@@ -15,15 +15,15 @@ latency a pilot cannot use. So H.264 is not a preference, it is the whole
 reason the ground path is cheap.
 
 **Short closed GOP.** A viewer cannot render anything until it receives an IDR
-frame. On a clean network nobody notices a 10-second GOP; on a Silvus mesh
+frame. On a clean network nobody notices a 10-second GOP; on a mesh radio
 that drops a burst, every loss costs the viewer the remainder of the GOP as a
-frozen or black frame. 1–2s keyframes are the difference between "flickers"
+frozen or black frame. 1-2s keyframes are the difference between "flickers"
 and "unusable".
 
 **No B-frames.** They buy compression by reordering, and reordering is latency.
 They also break the naive depacketizers in several WebRTC stacks.
 
-**Constrained bitrate.** A Silvus link has a fixed budget shared with MAVLink.
+**Constrained bitrate.** A radio link has a fixed budget shared with MAVLink.
 VBR spikes on a scene change are precisely how you starve telemetry at the
 worst moment — see `dscp` below, and `fc.stream_rate_hz` on the broker side.
 
@@ -54,7 +54,7 @@ PACKETIZATION_MODE = 1               # non-interleaved, what browsers expect
 RTP_PAYLOAD_SIZE = 1200
 
 # DSCP for video. AF31 sits below the class MAVLink uses, so a congested
-# Silvus link sheds video before it sheds control. This is deliberate and
+# radio link sheds video before it sheds control. This is deliberate and
 # should not be "optimised" upward.
 VIDEO_DSCP = 26                      # AF31
 MAVLINK_DSCP = 46                    # EF — for reference; set by the link, not here
@@ -268,7 +268,7 @@ def ffmpeg_publish_command(cam: CameraSpec, dest_url: str) -> list[str]:
     # Keep RTP payloads under the path MTU. Left alone, ffmpeg emits 1460-byte
     # packets and MediaMTX logs "RTP packets are too big (1460 > 1440),
     # remuxing them into smaller ones" — it re-packetises every frame of every
-    # camera. Worse over a Silvus mesh, where an oversized packet that does
+    # camera. Worse over a mesh radio, where an oversized packet that does
     # fragment costs the whole frame if either fragment is lost.
     cmd += ["-pkt_size", str(RTP_PAYLOAD_SIZE)]
     cmd += ["-f", "rtsp", "-rtsp_transport", "tcp", dest_url]

@@ -1,0 +1,32 @@
+# Mavguard router — companion computer config.
+#
+# Edit `name` and `source` for each aircraft, then deploy:
+#   ./deploy.sh user@companion --router --config deploy/router.toml
+#
+# The router reads MAVLink from the flight controller, runs a local broker
+# for authority enforcement, and connects outbound to the hub.
+
+[router]
+hub_url = "wss://mavguard.example.com"
+name = "Aircraft-1"
+source = "serial:/dev/ttyUSB0@57600"
+log_dir = "/var/lib/mavguard-router/logs"
+
+# The broker config enforces authority on the aircraft side. Without this,
+# the link is telemetry-only and no one can command.
+broker_config = "/etc/mavguard/router-broker.toml"
+
+# Uncomment for offline field use where physical proximity IS the auth:
+# trust_local = true
+
+# Stable identity so this kit reclaims its roster entry across reboots.
+# Defaults to hostname:source if omitted.
+# agent_id = "aircraft-1"
+
+# Cameras — uncomment and edit for each camera on the companion:
+# [[router.cameras]]
+# name = "Nose"
+# source = "/dev/video0"
+# bitrate_kbps = 2500
+# fps = 30
+# encoder = "auto"   # auto | nvmpi (Jetson) | v4l2m2m (Pi)

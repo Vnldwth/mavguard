@@ -1,0 +1,1358 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>Mavguard · Deck</title>
+<style>
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
+:root{
+  --bg:#0a0e17;--surface:#111827;--surface2:#1a2332;--border:#1e293b;
+  --text:#e2e8f0;--text2:#94a3b8;--text3:#64748b;
+  --accent:#3b82f6;--accent-dim:#1e3a5f;
+  --green:#22c55e;--green-dim:#052e1c;
+  --red:#ef4444;--red-dim:#2a0c0c;
+  --amber:#f59e0b;--amber-dim:#2a1a04;
+  --purple:#a855f7;
+  --font:-apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif;
+  --mono:'SF Mono',Menlo,Consolas,'Courier New',monospace;
+}
+html,body{height:100%;font-family:var(--font);background:var(--bg);color:var(--text);
+  overflow:hidden;touch-action:none;user-select:none;-webkit-user-select:none}
+
+/* ── Full-screen landscape layout ─────────────────────────────── */
+.app{display:grid;height:100vh;width:100vw;
+  grid-template-columns:minmax(0,1fr) 320px;
+  grid-template-rows:1fr 56px}
+.map-area{grid-row:1;grid-column:1;position:relative;background:#0d1117}
+.side{grid-row:1;grid-column:2;background:var(--surface);border-left:1px solid var(--border);
+  overflow-y:auto;display:flex;flex-direction:column;padding:10px;gap:8px}
+.bar{grid-row:2;grid-column:1/-1;background:var(--surface);border-top:1px solid var(--border);
+  display:flex;align-items:center;padding:0 16px;gap:12px}
+
+/* ── HUD overlay on map ───────────────────────────────────────── */
+.map-canvas{position:absolute;inset:0;display:block;width:100%;height:100%;
+  background:#0d1117;touch-action:none}
+
+.hud{position:absolute;pointer-events:none;font-family:var(--mono);color:var(--text)}
+.hud-tl{top:10px;left:10px;display:flex;flex-direction:column;gap:4px}
+.hud-tr{top:10px;right:10px;display:flex;flex-direction:column;align-items:flex-end;gap:4px}
+.hud-bl{bottom:10px;left:10px}
+.hud-item{background:rgba(10,14,23,0.82);border:1px solid var(--border);border-radius:6px;
+  padding:5px 10px;font-size:14px;backdrop-filter:blur(6px);white-space:nowrap}
+.hud-item .label{font-size:10px;color:var(--text3);text-transform:uppercase;letter-spacing:0.5px}
+.hud-item .val{font-size:20px;font-weight:700;font-variant-numeric:tabular-nums}
+.hud-item.armed .val{color:var(--red)}
+.hud-item.disarmed .val{color:var(--green)}
+.hud-item.warn .val{color:var(--amber)}
+
+/* ADI — small, overlaid on map top-center */
+.adi-wrap{position:absolute;top:10px;left:50%;transform:translateX(-50%);pointer-events:none}
+.adi{width:120px;height:120px;border-radius:50%;border:2px solid var(--border);overflow:hidden;
+  position:relative;background:linear-gradient(180deg,#1e3a5f 0%,#1e3a5f 50%,#3b2a1a 50%)}
+.adi-horizon{position:absolute;inset:-60px;
+  background:linear-gradient(180deg,#2563eb 0%,#60a5fa 48%,#fff 49%,#fff 51%,#92400e 52%,#78350f 100%);
+  transition:transform 0.12s ease}
+.adi-reticle{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);z-index:5;
+  width:60px;height:2px;background:var(--amber);border-radius:1px;box-shadow:0 0 4px rgba(0,0,0,.5)}
+.adi-dot{position:absolute;top:50%;left:50%;width:6px;height:6px;border-radius:50%;
+  background:var(--amber);transform:translate(-50%,-50%);z-index:6}
+
+/* Layer switch */
+.layer-switch{position:absolute;top:10px;right:340px;display:flex;gap:0;
+  background:rgba(17,24,39,0.9);border:1px solid var(--border);border-radius:5px;overflow:hidden;
+  backdrop-filter:blur(8px);pointer-events:auto}
+.layer-btn{font-family:var(--font);font-size:10px;font-weight:600;padding:5px 9px;
+  background:transparent;border:none;border-right:1px solid var(--border);color:var(--text3);cursor:pointer}
+.layer-btn:last-child{border-right:none}
+.layer-btn:hover{color:var(--text)}
+.layer-btn.active{background:var(--accent-dim);color:var(--accent)}
+
+/* ── Side panel ───────────────────────────────────────────────── */
+.panel-title{font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:1px;
+  color:var(--text3);padding-bottom:4px;border-bottom:1px solid var(--border)}
+
+/* Device selector */
+.device-sel{display:flex;flex-direction:column;gap:4px}
+.dev-card{display:flex;align-items:center;gap:8px;padding:8px 10px;
+  background:var(--surface2);border:2px solid var(--border);border-radius:6px;cursor:pointer;
+  transition:border-color 0.15s}
+.dev-card:hover{border-color:var(--accent)}
+.dev-card.active{border-color:var(--accent);background:var(--accent-dim)}
+.dev-card.gp-focus{outline:2px solid var(--amber);outline-offset:1px}
+.dev-name{font-weight:600;font-size:13px;flex:1}
+.dev-state{font-size:10px;padding:2px 6px;border-radius:3px;font-weight:600;text-transform:uppercase}
+.dev-state.online{background:var(--green-dim);color:var(--green)}
+.dev-state.offline{background:rgba(100,116,139,0.15);color:var(--text3)}
+
+/* Ownership */
+.own-box{background:var(--surface2);border:1px solid var(--border);border-radius:6px;
+  padding:10px;text-align:center}
+.own-status{font-size:18px;font-weight:700}
+.own-status.unowned{color:var(--text3)}
+.own-status.owned{color:var(--amber)}
+.own-status.mine{color:var(--green)}
+.own-detail{font-size:11px;color:var(--text2);margin-top:2px}
+
+/* Flight deck buttons — big, touch-friendly */
+.deck-grid{display:grid;grid-template-columns:1fr 1fr;gap:6px}
+.dk-btn{font-family:var(--font);font-size:13px;font-weight:600;padding:14px 6px;
+  border:1px solid var(--border);border-radius:8px;cursor:pointer;
+  background:var(--surface2);color:var(--text);text-align:center;
+  transition:all 0.15s;min-height:48px;touch-action:manipulation}
+.dk-btn:active{transform:scale(0.96)}
+.dk-btn:disabled{opacity:0.25;cursor:not-allowed;transform:none}
+.dk-btn.active-mode{background:var(--accent-dim);border-color:var(--accent);color:var(--accent)}
+.dk-btn.warn{border-color:var(--amber);color:var(--amber)}
+.dk-btn.warn:active{background:var(--amber-dim)}
+.dk-btn.danger{border-color:var(--red);color:var(--red)}
+.dk-btn.danger:active{background:var(--red-dim)}
+.dk-btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+.dk-btn.gp-focus{outline:2px solid var(--amber);outline-offset:1px}
+
+/* Arm button */
+.arm-btn{position:relative;overflow:hidden;grid-column:1/-1;min-height:54px}
+.arm-fill{position:absolute;left:0;top:0;bottom:0;width:0;
+  background:rgba(239,68,68,0.25);transition:width 0.05s linear;border-radius:7px}
+.arm-label{position:relative;z-index:1}
+
+/* Prearm / ack */
+.prearm{font-size:11px;color:var(--text2);text-align:center;padding:2px 0}
+.prearm.bad{color:var(--red)}
+.ack-line{font-family:var(--mono);font-size:11px;color:var(--text3);text-align:center;padding:2px 0;
+  min-height:16px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ack-line.ok{color:var(--green)}
+.ack-line.denied{color:var(--red)}
+.ack-line.pending{color:var(--amber)}
+
+/* Deck lock overlay */
+.deck-lock{font-size:12px;color:var(--text3);text-align:center;padding:6px;
+  background:var(--surface2);border:1px solid var(--border);border-radius:6px}
+.deck.locked .dk-btn{pointer-events:none;opacity:0.2}
+
+/* ── Bottom bar ───────────────────────────────────────────────── */
+.bar-section{display:flex;align-items:center;gap:8px}
+.bar-section+.bar-section{margin-left:auto}
+.bar-dot{width:8px;height:8px;border-radius:50%}
+.bar-dot.on{background:var(--green);box-shadow:0 0 6px var(--green)}
+.bar-dot.off{background:var(--red)}
+.bar-label{font-size:11px;color:var(--text2)}
+.bar-role{font-family:var(--mono);font-size:10px;padding:2px 6px;border-radius:3px;
+  text-transform:uppercase;letter-spacing:0.5px}
+.bar-role.pilot{background:var(--accent-dim);color:var(--accent)}
+.bar-role.payload-op{background:rgba(168,85,247,0.15);color:var(--purple)}
+.bar-role.observer{background:rgba(100,116,139,0.15);color:var(--text3)}
+
+/* Gamepad hint badges */
+.gp-hint{display:inline-flex;align-items:center;gap:4px;font-size:10px;color:var(--text3)}
+.gp-badge{display:inline-flex;align-items:center;justify-content:center;
+  min-width:20px;height:20px;padding:0 4px;border-radius:4px;font-size:10px;font-weight:700;
+  background:var(--surface2);border:1px solid var(--border);color:var(--text2)}
+
+/* Event toast */
+.toast-area{position:absolute;bottom:66px;left:50%;transform:translateX(-50%);
+  display:flex;flex-direction:column;align-items:center;gap:4px;pointer-events:none;z-index:20}
+.toast{background:rgba(10,14,23,0.92);border:1px solid var(--border);border-radius:6px;
+  padding:6px 14px;font-size:12px;backdrop-filter:blur(8px);
+  animation:toastIn 0.2s ease, toastOut 0.3s ease 3s forwards}
+.toast.denied{border-color:var(--red);color:var(--red)}
+.toast.ok{border-color:var(--green);color:var(--green)}
+.toast.claim{border-color:var(--green);color:var(--green)}
+@keyframes toastIn{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
+@keyframes toastOut{to{opacity:0;transform:translateY(-8px)}}
+
+/* Auth overlay */
+.auth-gate{position:fixed;inset:0;background:rgba(10,14,23,0.95);z-index:100;
+  display:flex;align-items:center;justify-content:center;flex-direction:column;gap:16px}
+.auth-gate h2{font-size:20px;color:var(--text)}
+.auth-gate button{font-family:var(--font);font-size:14px;font-weight:600;
+  padding:12px 32px;background:var(--accent);border:none;border-radius:8px;
+  color:#fff;cursor:pointer}
+</style>
+</head>
+<body>
+<div class="app">
+  <!-- Map with HUD overlays -->
+  <div class="map-area">
+    <canvas class="map-canvas" id="map"></canvas>
+
+    <div class="adi-wrap">
+      <div class="adi">
+        <div class="adi-horizon" id="adi-horizon"></div>
+        <div class="adi-reticle"></div>
+        <div class="adi-dot"></div>
+      </div>
+    </div>
+
+    <div class="hud hud-tl">
+      <div class="hud-item" id="hud-arm"><div class="label">Status</div><div class="val" id="val-arm">--</div></div>
+      <div class="hud-item"><div class="label">Mode</div><div class="val" id="val-mode">--</div></div>
+      <div class="hud-item"><div class="label">Battery</div><div class="val" id="val-batt">--<span class="label"> %</span></div></div>
+    </div>
+
+    <div class="hud hud-tr">
+      <div class="hud-item"><div class="label">ALT MSL</div><div class="val" id="val-alt-msl">--<span class="label"> m</span></div></div>
+      <div class="hud-item"><div class="label">ALT AGL</div><div class="val" id="val-alt-agl">--<span class="label"> m</span></div></div>
+      <div class="hud-item"><div class="label">Speed</div><div class="val" id="val-speed">--<span class="label"> m/s</span></div></div>
+      <div class="hud-item"><div class="label">HDG</div><div class="val" id="val-hdg">--<span class="label">&deg;</span></div></div>
+      <div class="hud-item"><div class="label">Sats</div><div class="val" id="val-sats">--</div></div>
+    </div>
+
+    <div class="hud hud-bl">
+      <div class="hud-item" id="hud-pos"><div class="label">Position</div><div class="val" id="val-pos" style="font-size:13px">--</div></div>
+    </div>
+
+    <div class="layer-switch">
+      <button class="layer-btn" data-layer="satellite" onclick="setTileLayer('satellite')">SAT</button>
+      <button class="layer-btn" data-layer="street" onclick="setTileLayer('street')">MAP</button>
+      <button class="layer-btn" data-layer="none" onclick="setTileLayer('none')">OFF</button>
+    </div>
+
+    <div class="toast-area" id="toasts"></div>
+  </div>
+
+  <!-- Side panel -->
+  <div class="side">
+    <div class="panel-title">Devices</div>
+    <div class="device-sel" id="device-list"></div>
+
+    <div class="panel-title" style="margin-top:4px">Ownership</div>
+    <div class="own-box">
+      <div class="own-status unowned" id="own-status">UNOWNED</div>
+      <div class="own-detail" id="own-detail">No owner</div>
+    </div>
+    <div class="deck-grid" style="margin-bottom:4px">
+      <button class="dk-btn primary" id="btn-claim" onclick="sendCtrl('claim')" disabled>Claim</button>
+      <button class="dk-btn" id="btn-release" onclick="sendCtrl('release')" disabled>Release</button>
+    </div>
+
+    <div class="panel-title" style="margin-top:4px">Flight Deck</div>
+    <div class="deck" id="deck">
+      <div class="deck-grid">
+        <button class="dk-btn" data-mode="5"  onclick="setMode(5)">LOITER</button>
+        <button class="dk-btn" data-mode="16" onclick="setMode(16)">POSHOLD</button>
+        <button class="dk-btn" data-mode="2"  onclick="setMode(2)">ALT HOLD</button>
+        <button class="dk-btn" data-mode="0"  onclick="setMode(0)">STAB</button>
+        <button class="dk-btn" data-mode="3"  onclick="setMode(3)">AUTO</button>
+        <button class="dk-btn" data-mode="4"  onclick="setMode(4)">GUIDED</button>
+        <button class="dk-btn warn" data-mode="6" onclick="setMode(6)">RTL</button>
+        <button class="dk-btn warn" data-mode="9" onclick="setMode(9)">LAND</button>
+      </div>
+      <div class="deck-grid" style="margin-top:6px">
+        <button class="dk-btn primary" id="btn-takeoff" onclick="doTakeoff()" disabled>Takeoff</button>
+        <button class="dk-btn warn" onclick="setMode(9)">Land</button>
+      </div>
+      <button class="dk-btn arm-btn danger" id="btn-arm"
+              onmousedown="beginArmHold(event)" ontouchstart="beginArmHold(event)"
+              onmouseup="cancelArmHold()" onmouseleave="cancelArmHold()" ontouchend="cancelArmHold()" ontouchcancel="cancelArmHold()">
+        <span class="arm-fill" id="arm-fill"></span>
+        <span class="arm-label" id="arm-label">HOLD TO ARM</span>
+      </button>
+      <div class="prearm" id="prearm">&nbsp;</div>
+      <div class="ack-line" id="ack-line">&nbsp;</div>
+    </div>
+    <div class="deck-lock" id="deck-lock">Claim control to command this vehicle.</div>
+  </div>
+
+  <!-- Bottom bar -->
+  <div class="bar">
+    <div class="bar-section">
+      <div class="bar-dot off" id="dot-mav"></div>
+      <span class="bar-label" id="label-mav">MAV: --</span>
+      <div class="bar-dot off" id="dot-ctrl"></div>
+      <span class="bar-label" id="label-ctrl">CTRL: --</span>
+      <span class="bar-role observer" id="bar-role">observer</span>
+    </div>
+    <div class="bar-section" id="gp-hints">
+      <span class="gp-hint"><span class="gp-badge">LS</span> Pan</span>
+      <span class="gp-hint"><span class="gp-badge">D</span> Zoom</span>
+      <span class="gp-hint"><span class="gp-badge">A</span> Claim</span>
+      <span class="gp-hint"><span class="gp-badge">Y</span> RTL</span>
+      <span class="gp-hint"><span class="gp-badge">LB</span> Land</span>
+      <span class="gp-hint"><span class="gp-badge">RB</span> Takeoff</span>
+      <span class="gp-hint"><span class="gp-badge">LT+RT</span> Arm</span>
+      <span class="gp-hint" id="gp-status" style="color:var(--text3)">No gamepad</span>
+    </div>
+  </div>
+</div>
+
+<div class="auth-gate" id="auth-gate" hidden>
+  <h2>Sign in to Mavguard</h2>
+  <button onclick="startLogin()">Sign in with SSO</button>
+</div>
+
+<script>
+// ══════════════════════════════════════════════════════════════════
+// MAVLink constants & frame building (shared with index.html)
+// ══════════════════════════════════════════════════════════════════
+
+const HEARTBEAT = 0, SYS_STATUS = 1, SET_MODE = 11,
+      GPS_RAW_INT = 24, ATTITUDE = 30, GLOBAL_POSITION_INT = 33,
+      VFR_HUD = 74, COMMAND_LONG = 76, COMMAND_ACK = 77, STATUSTEXT = 253;
+
+const CMD_NAV_TAKEOFF = 22, CMD_DO_SET_MODE = 176,
+      CMD_COMPONENT_ARM_DISARM = 400;
+
+const RESULT_NAMES = {0:'ACCEPTED',1:'TEMPORARILY_REJECTED',2:'DENIED',
+                      3:'UNSUPPORTED',4:'FAILED',5:'IN_PROGRESS',6:'CANCELLED'};
+
+const CRC_EXTRA = {
+  0:50,1:124,11:89,20:214,21:159,22:220,23:168,24:24,30:39,33:104,
+  39:254,40:230,41:28,42:28,43:132,44:221,45:232,46:11,47:153,
+  51:196,73:38,74:20,76:152,77:143,253:83,
+};
+
+const GCS_SYSTEM_ID = 255, GCS_COMPONENT_ID = 190;
+let TARGET_SYSTEM = 1, TARGET_COMPONENT = 1, txSeq = 0;
+
+const COPTER_MODES = {
+  0:'STABILIZE',1:'ACRO',2:'ALT_HOLD',3:'AUTO',4:'GUIDED',5:'LOITER',
+  6:'RTL',7:'CIRCLE',9:'LAND',11:'DRIFT',13:'SPORT',14:'FLIP',
+  15:'AUTOTUNE',16:'POSHOLD',17:'BRAKE',18:'THROW',19:'AVOID_ADSB',
+  20:'GUIDED_NOGPS',21:'SMART_RTL',22:'FLOWHOLD',23:'FOLLOW',24:'ZIGZAG',
+  25:'SYSTEMID',26:'AUTOROTATE',27:'AUTO_RTL'
+};
+
+function crc16mcrf4xx(bytes) {
+  let crc = 0xFFFF;
+  for (const b of bytes) {
+    let tmp = b ^ (crc & 0xFF);
+    tmp = (tmp ^ (tmp << 4)) & 0xFF;
+    crc = ((crc >> 8) ^ (tmp << 8) ^ (tmp << 3) ^ (tmp >> 4)) & 0xFFFF;
+  }
+  return crc;
+}
+
+function buildFrame(msgId, payload) {
+  const len = payload.length;
+  const frame = new Uint8Array(10 + len + 2);
+  frame[0] = 0xFD; frame[1] = len; frame[2] = 0; frame[3] = 0;
+  frame[4] = txSeq; txSeq = (txSeq + 1) & 0xFF;
+  frame[5] = GCS_SYSTEM_ID; frame[6] = GCS_COMPONENT_ID;
+  frame[7] = msgId & 0xFF; frame[8] = (msgId >> 8) & 0xFF; frame[9] = (msgId >> 16) & 0xFF;
+  frame.set(payload, 10);
+  const crcInput = new Uint8Array(9 + len + 1);
+  crcInput.set(frame.subarray(1, 10), 0);
+  crcInput.set(payload, 9);
+  crcInput[9 + len] = CRC_EXTRA[msgId] ?? 0;
+  const crc = crc16mcrf4xx(crcInput);
+  frame[10 + len] = crc & 0xFF;
+  frame[11 + len] = (crc >> 8) & 0xFF;
+  return frame;
+}
+
+function sendFrame(msgId, payload) {
+  if (!wsMav || wsMav.readyState !== 1) return false;
+  wsMav.send(buildFrame(msgId, payload));
+  return true;
+}
+
+function sendCommandLong(command, p = [], confirmation = 0) {
+  const buf = new ArrayBuffer(33), dv = new DataView(buf);
+  for (let i = 0; i < 7; i++) dv.setFloat32(i * 4, p[i] || 0, true);
+  dv.setUint16(28, command, true);
+  dv.setUint8(30, TARGET_SYSTEM); dv.setUint8(31, TARGET_COMPONENT);
+  dv.setUint8(32, confirmation);
+  pendingAcks.set(command, Date.now());
+  return sendFrame(COMMAND_LONG, new Uint8Array(buf));
+}
+
+function sendSetMode(customMode) {
+  const buf = new ArrayBuffer(6), dv = new DataView(buf);
+  dv.setUint32(0, customMode, true);
+  dv.setUint8(4, TARGET_SYSTEM);
+  dv.setUint8(5, 1);
+  return sendFrame(SET_MODE, new Uint8Array(buf));
+}
+
+// ══════════════════════════════════════════════════════════════════
+// State
+// ══════════════════════════════════════════════════════════════════
+
+let wsMav = null, wsCtrl = null, wsHub = null;
+let connected = false, myClientId = null, myRole = 'observer';
+let ownershipState = {status:'unowned', owner:null};
+let appMode = null, allowDeviceEdit = false;
+let roster = [], selectedDevice = null;
+let trail = [];
+const MAX_TRAIL = 500;
+const pendingAcks = new Map();
+
+const state = {
+  lat:0, lon:0, alt_msl:0, alt_agl:0, heading:0, speed:0,
+  roll:0, pitch:0, yaw:0, battery:-1, armed:false,
+  flight_mode:'', satellites:0, fix_type:0
+};
+
+// ══════════════════════════════════════════════════════════════════
+// Identity (OIDC — same as index.html)
+// ══════════════════════════════════════════════════════════════════
+
+const AUTH_KEY = 'mavguard.auth', PKCE_KEY = 'mavguard.pkce';
+let authConfig = {required: false}, identity = null;
+
+function b64url(bytes) {
+  return btoa(String.fromCharCode(...new Uint8Array(bytes)))
+    .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+function randomVerifier() { return b64url(crypto.getRandomValues(new Uint8Array(32))); }
+async function challengeFor(v) {
+  return b64url(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(v)));
+}
+function decodeJwt(token) {
+  try {
+    const p = token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
+    return JSON.parse(atob(p.padEnd(p.length + (4 - p.length % 4) % 4, '=')));
+  } catch(e) { return null; }
+}
+
+function loadIdentity() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(AUTH_KEY) ||
+                             sessionStorage.getItem(AUTH_KEY) || 'null');
+    if (saved && saved.expires_at > Date.now() / 1000 + 30) return saved;
+    if (saved && saved.refresh_token) return saved;
+  } catch(e) {}
+  clearIdentity();
+  return null;
+}
+function saveIdentity(id) {
+  try { localStorage.setItem(AUTH_KEY, JSON.stringify(id)); } catch(e) {}
+  sessionStorage.removeItem(AUTH_KEY);
+}
+function clearIdentity() {
+  try { localStorage.removeItem(AUTH_KEY); } catch(e) {}
+  sessionStorage.removeItem(AUTH_KEY);
+}
+
+const RENEW_MARGIN_S = 120;
+let renewTimer = null;
+
+function scheduleRenewal() {
+  if (renewTimer) clearTimeout(renewTimer);
+  if (!identity || !identity.refresh_token) return;
+  const left = identity.expires_at - Date.now() / 1000 - RENEW_MARGIN_S;
+  if (left <= 0) { renewIdentity(); return; }
+  renewTimer = setTimeout(renewIdentity, left * 1000);
+}
+
+async function renewIdentity() {
+  if (!identity || !identity.refresh_token) return;
+  try {
+    const r = await fetch('/api/auth/token', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({grant_type: 'refresh_token', refresh_token: identity.refresh_token}),
+    });
+    if (!r.ok) { toast('Session renewal failed — sign in again', 'denied'); return; }
+    const data = await r.json();
+    const claims = decodeJwt(data.access_token);
+    identity = {
+      token: data.access_token,
+      refresh_token: data.refresh_token || identity.refresh_token,
+      expires_at: claims?.exp || (Date.now() / 1000 + (data.expires_in || 3600)),
+      name: claims?.preferred_username || claims?.name || identity.name,
+      groups: claims?.groups || identity.groups || [],
+    };
+    saveIdentity(identity);
+    scheduleRenewal();
+  } catch(e) { toast('Token renewal error', 'denied'); }
+}
+
+async function startLogin() {
+  const verifier = randomVerifier();
+  const challenge = await challengeFor(verifier);
+  sessionStorage.setItem(PKCE_KEY, verifier);
+  const params = new URLSearchParams({
+    response_type: 'code',
+    client_id: authConfig.client_id,
+    redirect_uri: location.origin + '/deck',
+    scope: 'openid profile email',
+    code_challenge: challenge,
+    code_challenge_method: 'S256',
+    state: 'deck',
+  });
+  location.href = authConfig.authorization_endpoint + '?' + params;
+}
+
+async function completeLoginIfReturning() {
+  const params = new URLSearchParams(location.search);
+  const code = params.get('code');
+  if (!code) return false;
+  const verifier = sessionStorage.getItem(PKCE_KEY);
+  if (!verifier) return false;
+  sessionStorage.removeItem(PKCE_KEY);
+  history.replaceState(null, '', '/deck');
+  try {
+    const r = await fetch('/api/auth/token', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        grant_type: 'authorization_code',
+        code,
+        redirect_uri: location.origin + '/deck',
+        code_verifier: verifier,
+      }),
+    });
+    if (!r.ok) { toast('Login failed', 'denied'); return false; }
+    const data = await r.json();
+    const claims = decodeJwt(data.access_token);
+    identity = {
+      token: data.access_token,
+      refresh_token: data.refresh_token,
+      expires_at: claims?.exp || (Date.now() / 1000 + (data.expires_in || 3600)),
+      name: claims?.preferred_username || claims?.name || 'user',
+      groups: claims?.groups || [],
+    };
+    saveIdentity(identity);
+    scheduleRenewal();
+    return true;
+  } catch(e) { toast('Login error', 'denied'); return false; }
+}
+
+// ══════════════════════════════════════════════════════════════════
+// Toast notifications (replace the event log)
+// ══════════════════════════════════════════════════════════════════
+
+function toast(text, cls) {
+  const area = document.getElementById('toasts');
+  const el = document.createElement('div');
+  el.className = 'toast ' + (cls || '');
+  el.textContent = text;
+  area.appendChild(el);
+  setTimeout(() => el.remove(), 3500);
+  while (area.children.length > 5) area.removeChild(area.firstChild);
+}
+
+// ══════════════════════════════════════════════════════════════════
+// Mode detection & connection
+// ══════════════════════════════════════════════════════════════════
+
+async function detectMode() {
+  let mode = 'direct';
+  try {
+    const r = await fetch('/api/mode', {cache: 'no-store'});
+    if (r.ok) {
+      const info = await r.json();
+      mode = info.mode === 'hub' ? 'hub' : 'direct';
+      if (info.allow_device_edit === false) allowDeviceEdit = false;
+      if (info.auth) authConfig = info.auth;
+    }
+  } catch(e) {}
+
+  appMode = mode;
+  identity = loadIdentity();
+  if (authConfig.required) await completeLoginIfReturning();
+  if (identity && identity.expires_at <= Date.now() / 1000 + RENEW_MARGIN_S) {
+    await renewIdentity();
+  } else {
+    scheduleRenewal();
+  }
+
+  if (authConfig.required && !identity) {
+    document.getElementById('auth-gate').hidden = false;
+    return;
+  }
+  document.getElementById('auth-gate').hidden = true;
+
+  if (mode === 'hub') connectHub();
+  else connectDirect();
+}
+
+function serverOrigin() {
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  const host = location.hostname || 'localhost';
+  const port = location.port;
+  return {proto, host, port, base: port ? `${proto}://${host}:${port}` : `${proto}://${host}`};
+}
+
+function connectDirect() {
+  const {host, port} = serverOrigin();
+  connect(host, port);
+}
+
+// ── Hub ──
+
+function connectHub() {
+  const {base} = serverOrigin();
+  wsHub = new WebSocket(`${base}/hub`);
+  wsHub.onopen = () => toast('Hub connected', 'ok');
+  wsHub.onclose = () => {
+    toast('Hub disconnected');
+    wsHub = null;
+    setTimeout(connectHub, 3000);
+  };
+  wsHub.onmessage = e => {
+    try {
+      const msg = JSON.parse(e.data);
+      if (msg.op === 'roster') {
+        roster = msg.devices || [];
+        renderRoster();
+        if (!selectedDevice && roster.length > 0) selectDevice(roster[0].id);
+      } else if (msg.op === 'device_update') {
+        const idx = roster.findIndex(d => d.id === msg.device?.id);
+        if (idx >= 0) roster[idx] = {...roster[idx], ...msg.device};
+        else if (msg.device) roster.push(msg.device);
+        renderRoster();
+      } else if (msg.op === 'device_removed') {
+        roster = roster.filter(d => d.id !== msg.device_id);
+        renderRoster();
+      }
+    } catch(err) {}
+  };
+}
+
+function renderRoster() {
+  const el = document.getElementById('device-list');
+  if (roster.length === 0) {
+    el.innerHTML = '<div style="font-size:12px;color:var(--text3);padding:8px">No devices</div>';
+    return;
+  }
+  el.innerHTML = roster.map((d, i) => {
+    const active = d.id === selectedDevice ? ' active' : '';
+    const online = d.state && d.state !== 'offline' ? 'online' : 'offline';
+    return `<div class="dev-card${active}" data-idx="${i}" onclick="selectDevice('${d.id}')">
+      <span class="dev-name">${esc(d.name || d.id)}</span>
+      <span class="dev-state ${online}">${online}</span>
+    </div>`;
+  }).join('');
+}
+
+function selectDevice(id) {
+  if (selectedDevice === id && connected) return;
+  if (connected) disconnect();
+  selectedDevice = id;
+  renderRoster();
+  const {host, port} = serverOrigin();
+  connect(host, port, `/device/${id}`);
+}
+
+// ── Device connection ──
+
+function connect(host, port, prefix) {
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  myClientId = `deck-${Date.now() % 100000}`;
+  const origin = port ? `${proto}://${host}:${port}` : `${proto}://${host}`;
+  const base = origin + (prefix || '');
+
+  wsMav = new WebSocket(`${base}/mavlink?client_id=${encodeURIComponent(myClientId)}`);
+  wsMav.binaryType = 'arraybuffer';
+  wsMav.onopen = () => setDot('mav', true);
+  wsMav.onclose = () => setDot('mav', false);
+  wsMav.onmessage = e => { if (e.data instanceof ArrayBuffer) parseMavlink(new Uint8Array(e.data)); };
+
+  wsCtrl = new WebSocket(`${base}/control`);
+  wsCtrl.onopen = () => {
+    setDot('ctrl', true);
+    connected = true;
+    const ident = {op:'identify', client_id:myClientId, name:'Deck'};
+    if (identity) ident.token = identity.token;
+    wsCtrl.send(JSON.stringify(ident));
+    wsCtrl.send(JSON.stringify({op:'status'}));
+  };
+  wsCtrl.onclose = () => {
+    setDot('ctrl', false);
+    connected = false;
+    myRole = 'observer';
+    ownershipState = {status:'unowned', owner:null};
+    updateOwnership();
+    updateDeck();
+    renderRole();
+  };
+  wsCtrl.onmessage = e => {
+    try { handleControlMsg(JSON.parse(e.data)); } catch(err) {}
+  };
+}
+
+function disconnect() {
+  if (wsMav) wsMav.close();
+  if (wsCtrl) wsCtrl.close();
+  wsMav = wsCtrl = null;
+  connected = false;
+  myRole = 'observer';
+  ownershipState = {status:'unowned', owner:null};
+  updateOwnership();
+  updateDeck();
+  renderRole();
+}
+
+function setDot(which, on) {
+  document.getElementById(`dot-${which}`).className = `bar-dot ${on?'on':'off'}`;
+  const label = which === 'mav' ? 'MAV' : 'CTRL';
+  document.getElementById(`label-${which}`).textContent = `${label}: ${on?'OK':'--'}`;
+}
+
+function renderRole() {
+  const el = document.getElementById('bar-role');
+  el.className = `bar-role ${myRole}`;
+  el.textContent = myRole;
+}
+
+// ── Control channel ──
+
+function sendCtrl(op, extra) {
+  if (!wsCtrl || wsCtrl.readyState !== 1) {
+    toast(`Cannot ${op}: not connected`, 'denied');
+    return;
+  }
+  wsCtrl.send(JSON.stringify({op, ...extra}));
+}
+
+function handleControlMsg(msg) {
+  if (msg.op === 'ack') {
+    if (msg.status === 'ok') {
+      toast(`${msg.action || 'OK'}`, 'ok');
+    } else {
+      toast(`${msg.action || 'error'}: ${msg.reason || msg.status}`, 'denied');
+    }
+    updateOwnership();
+    updateDeck();
+  }
+  else if (msg.op === 'status') {
+    ownershipState = {status: msg.ownership || 'unowned', owner: msg.owner || null};
+    if (msg.role) myRole = msg.role;
+    renderRole();
+    updateOwnership();
+    updateDeck();
+  }
+  else if (msg.op === 'notify') {
+    const cls = msg.event === 'claimed' || msg.event === 'force_claimed' ? 'claim'
+              : msg.event === 'denied' ? 'denied' : '';
+    toast(`${msg.client || ''} ${msg.event || ''}`.trim(), cls);
+    if (msg.ownership) ownershipState.status = msg.ownership;
+    if (msg.owner !== undefined) ownershipState.owner = msg.owner;
+    updateOwnership();
+    updateDeck();
+  }
+}
+
+// ══════════════════════════════════════════════════════════════════
+// Ownership & Flight Deck UI
+// ══════════════════════════════════════════════════════════════════
+
+function iOwnVehicle() {
+  return connected && ownershipState.status !== 'unowned'
+      && ownershipState.owner === myClientId;
+}
+
+function updateOwnership() {
+  const statusEl = document.getElementById('own-status');
+  const detailEl = document.getElementById('own-detail');
+  const mine = iOwnVehicle();
+
+  if (ownershipState.status === 'unowned') {
+    statusEl.className = 'own-status unowned';
+    statusEl.textContent = 'UNOWNED';
+    detailEl.textContent = 'No owner';
+  } else if (mine) {
+    statusEl.className = 'own-status mine';
+    statusEl.textContent = 'YOU OWN';
+    detailEl.textContent = 'You hold control';
+  } else {
+    statusEl.className = 'own-status owned';
+    statusEl.textContent = 'OWNED';
+    detailEl.textContent = `Held by ${ownershipState.owner || 'another operator'}`;
+  }
+
+  const pilot = myRole === 'pilot';
+  document.getElementById('btn-claim').disabled = !connected || !pilot;
+  document.getElementById('btn-release').disabled = !connected;
+}
+
+function updateDeck() {
+  const deck = document.getElementById('deck');
+  const lock = document.getElementById('deck-lock');
+  const owned = iOwnVehicle();
+
+  deck.classList.toggle('locked', !owned);
+  lock.hidden = owned;
+  if (!owned) {
+    lock.textContent = !connected ? 'Connect to a device first.'
+      : myRole !== 'pilot' ? `Role "${myRole}" cannot command.`
+      : ownershipState.status === 'unowned' ? 'Claim control to command.'
+      : `Held by ${ownershipState.owner || 'another operator'}.`;
+  }
+
+  document.querySelectorAll('.dk-btn[data-mode]').forEach(b => {
+    b.classList.toggle('active-mode', COPTER_MODES[b.dataset.mode] === state.flight_mode);
+  });
+
+  const arm = document.getElementById('btn-arm');
+  arm.classList.toggle('armed', state.armed);
+  document.getElementById('arm-label').textContent = state.armed ? 'HOLD TO DISARM' : 'HOLD TO ARM';
+
+  const airborne = state.alt_agl > 1.5;
+  const takeoff = document.getElementById('btn-takeoff');
+  takeoff.disabled = !state.armed || airborne;
+  takeoff.textContent = airborne && state.armed ? 'In flight' : 'Takeoff';
+
+  const pre = document.getElementById('prearm');
+  if (state.armed) {
+    pre.className = 'prearm';
+    pre.textContent = airborne ? `airborne · ${state.alt_agl.toFixed(0)}m AGL` : 'armed, on ground';
+  } else if (state.fix_type < 3 || state.satellites < 6) {
+    pre.className = 'prearm bad';
+    pre.textContent = `GPS not ready · ${state.satellites} sats`;
+  } else if (state.battery >= 0 && state.battery < 20) {
+    pre.className = 'prearm bad';
+    pre.textContent = `battery ${state.battery}%`;
+  } else {
+    pre.className = 'prearm';
+    pre.textContent = `${state.satellites} sats · fix ok`;
+  }
+}
+
+function setMode(mode) {
+  if (!iOwnVehicle()) return;
+  showAck(`MODE ${COPTER_MODES[mode] || mode}`, 'pending');
+  sendCommandLong(CMD_DO_SET_MODE, [1, mode, 0, 0, 0, 0, 0]);
+}
+
+function doTakeoff() {
+  if (!iOwnVehicle() || !state.armed) return;
+  showAck('TAKEOFF 30m', 'pending');
+  sendCommandLong(CMD_NAV_TAKEOFF, [0, 0, 0, 0, 0, 0, 30]);
+}
+
+// Hold-to-arm
+const ARM_HOLD_MS = 1800;
+let armTimer = null, armStart = 0, armRaf = null;
+
+function armProgress() {
+  const pct = Math.min(100, (Date.now() - armStart) / ARM_HOLD_MS * 100);
+  document.getElementById('arm-fill').style.width = pct + '%';
+  if (pct < 100) armRaf = requestAnimationFrame(armProgress);
+}
+
+function beginArmHold(e) {
+  if (e) e.preventDefault();
+  if (!iOwnVehicle() || armTimer) return;
+  armStart = Date.now();
+  armRaf = requestAnimationFrame(armProgress);
+  document.getElementById('arm-label').textContent = 'KEEP HOLDING…';
+  const wasArmed = state.armed;
+  armTimer = setTimeout(() => {
+    armTimer = null;
+    cancelAnimationFrame(armRaf);
+    document.getElementById('arm-fill').style.width = '100%';
+    setTimeout(() => { document.getElementById('arm-fill').style.width = '0%'; }, 250);
+    showAck(wasArmed ? 'DISARM' : 'ARM', 'pending');
+    sendCommandLong(CMD_COMPONENT_ARM_DISARM, [wasArmed ? 0 : 1, 0, 0, 0, 0, 0, 0]);
+    updateDeck();
+  }, ARM_HOLD_MS);
+}
+
+function cancelArmHold() {
+  if (!armTimer) return;
+  clearTimeout(armTimer);
+  armTimer = null;
+  cancelAnimationFrame(armRaf);
+  document.getElementById('arm-fill').style.width = '0%';
+  updateDeck();
+}
+
+function showAck(text, cls) {
+  const el = document.getElementById('ack-line');
+  el.className = 'ack-line ' + (cls || '');
+  el.textContent = text;
+}
+
+function onCommandAck(command, result) {
+  pendingAcks.delete(command);
+  const name = RESULT_NAMES[result] || result;
+  if (result === 0) { showAck(`${cmdName(command)} accepted`, 'ok'); return; }
+  let why = '';
+  if (result === 2) {
+    if (myRole !== 'pilot') why = ' (role)';
+    else if (!iOwnVehicle()) why = ' (ownership)';
+    else why = ' (vehicle)';
+  }
+  showAck(`${cmdName(command)} ${name}${why}`, 'denied');
+  toast(`${cmdName(command)} ${name}${why}`, 'denied');
+}
+
+function cmdName(c) {
+  return {16:'WPT',20:'RTL',21:'LAND',22:'TAKEOFF',176:'MODE',300:'MISSION',400:'ARM'}[c] || `CMD${c}`;
+}
+
+// ══════════════════════════════════════════════════════════════════
+// MAVLink parsing
+// ══════════════════════════════════════════════════════════════════
+
+function parseMavlink(buf) {
+  let i = 0;
+  while (i < buf.length) {
+    if (buf[i] === 0xFD) {
+      if (i + 10 > buf.length) break;
+      const len = buf[i+1];
+      if (i + 10 + len + 2 > buf.length) break;
+      const msgId = buf[i+7] | (buf[i+8] << 8) | (buf[i+9] << 16);
+      processMsg(msgId, buf, i + 10, len, i);
+      i += 10 + len + 2;
+      if (buf[i-10-len-2+2] & 0x01) i += 13;
+    } else if (buf[i] === 0xFE) {
+      if (i + 6 > buf.length) break;
+      const len = buf[i+1];
+      if (i + 8 + len > buf.length) break;
+      const msgId = buf[i+5];
+      processMsg(msgId, buf, i + 6, len, i);
+      i += 8 + len;
+    } else { i++; }
+  }
+  updateUI();
+}
+
+function processMsg(msgId, buf, ps, pl, fs) {
+  const dv = new DataView(buf.buffer, buf.byteOffset + ps, pl);
+
+  if (msgId === GLOBAL_POSITION_INT && pl >= 28) {
+    state.lat = dv.getInt32(4, true) / 1e7;
+    state.lon = dv.getInt32(8, true) / 1e7;
+    state.alt_msl = dv.getInt32(12, true) / 1000;
+    state.alt_agl = dv.getInt32(16, true) / 1000;
+    const hdg = dv.getUint16(26, true);
+    if (hdg !== 65535) state.heading = hdg / 100;
+    state.speed = Math.sqrt(
+      Math.pow(dv.getInt16(20,true)/100,2) + Math.pow(dv.getInt16(22,true)/100,2));
+    if (state.lat !== 0 || state.lon !== 0) {
+      trail.push({lat:state.lat, lon:state.lon});
+      if (trail.length > MAX_TRAIL) trail.shift();
+    }
+  }
+  else if (msgId === GPS_RAW_INT && pl >= 30) {
+    state.fix_type = dv.getUint8(8);
+    state.satellites = dv.getUint8(29);
+    if (state.fix_type >= 2 && state.lat === 0) {
+      state.lat = dv.getInt32(9, true) / 1e7;
+      state.lon = dv.getInt32(13, true) / 1e7;
+    }
+  }
+  else if (msgId === ATTITUDE && pl >= 16) {
+    state.roll = dv.getFloat32(4, true) * 180 / Math.PI;
+    state.pitch = dv.getFloat32(8, true) * 180 / Math.PI;
+    state.yaw = dv.getFloat32(12, true) * 180 / Math.PI;
+  }
+  else if (msgId === VFR_HUD && pl >= 20) {
+    state.speed = dv.getFloat32(4, true);
+    state.heading = ((dv.getInt16(16, true) % 360) + 360) % 360;
+  }
+  else if (msgId === SYS_STATUS && pl >= 31) {
+    const batt = dv.getInt8(30);
+    if (batt >= 0) state.battery = batt;
+  }
+  else if (msgId === COMMAND_ACK && pl >= 3) {
+    onCommandAck(dv.getUint16(0, true), dv.getUint8(2));
+  }
+  else if (msgId === STATUSTEXT && pl >= 2) {
+    const raw = new Uint8Array(buf.buffer, buf.byteOffset + ps + 1, Math.min(50, pl - 1));
+    const txt = new TextDecoder().decode(raw).replace(/\0.*$/, '').trim();
+    if (txt) toast(txt);
+  }
+  else if (msgId === HEARTBEAT && pl >= 9) {
+    if (dv.getUint8(5) === 8) return;
+    const sysId = buf[fs + 5];
+    if (sysId && sysId !== 255) { TARGET_SYSTEM = sysId; TARGET_COMPONENT = 1; }
+    const customMode = dv.getUint32(0, true);
+    const baseMode = dv.getUint8(6);
+    state.armed = !!(baseMode & 0x80);
+    state.flight_mode = COPTER_MODES[customMode] || String(customMode);
+  }
+}
+
+function updateUI() {
+  // HUD values
+  const hudArm = document.getElementById('hud-arm');
+  hudArm.className = 'hud-item ' + (state.armed ? 'armed' : 'disarmed');
+  document.getElementById('val-arm').textContent = state.armed ? 'ARMED' : 'DISARMED';
+  document.getElementById('val-mode').textContent = state.flight_mode || '--';
+  document.getElementById('val-alt-msl').innerHTML = state.alt_msl.toFixed(1) + '<span class="label"> m</span>';
+  document.getElementById('val-alt-agl').innerHTML = state.alt_agl.toFixed(1) + '<span class="label"> m</span>';
+  document.getElementById('val-speed').innerHTML = state.speed.toFixed(1) + '<span class="label"> m/s</span>';
+  document.getElementById('val-hdg').innerHTML = state.heading.toFixed(0) + '<span class="label">&deg;</span>';
+  const battEl = document.getElementById('val-batt');
+  const battVal = state.battery >= 0 ? state.battery : '--';
+  battEl.innerHTML = battVal + '<span class="label"> %</span>';
+  if (state.battery >= 0 && state.battery < 20) {
+    battEl.closest('.hud-item').classList.add('warn');
+  } else {
+    battEl.closest('.hud-item').classList.remove('warn');
+  }
+  document.getElementById('val-sats').textContent = state.satellites;
+  if (state.lat !== 0 || state.lon !== 0) {
+    document.getElementById('val-pos').textContent = `${state.lat.toFixed(6)}, ${state.lon.toFixed(6)}`;
+  }
+
+  // ADI
+  const pitchPx = Math.max(-40, Math.min(40, state.pitch * 1.5));
+  document.getElementById('adi-horizon').style.transform =
+    `rotate(${-state.roll}deg) translateY(${pitchPx}px)`;
+
+  drawMap();
+  updateDeck();
+}
+
+// ══════════════════════════════════════════════════════════════════
+// Map (Canvas, same projection as index.html)
+// ══════════════════════════════════════════════════════════════════
+
+const mapCanvas = document.getElementById('map');
+const mapCtx = mapCanvas.getContext('2d');
+let mapCenter = null, mapZoom = 17;
+const TILE_SIZE = 256;
+
+const TILE_LAYERS = {
+  satellite:{max:19, url:z=>`https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}`},
+  street:{max:19, url:z=>`https://tile.openstreetmap.org/{z}/{x}/{y}.png`},
+  none:{max:22, url:null},
+};
+let tileLayer = localStorage.getItem('mavguard.tileLayer') || 'satellite';
+const tileCache = new Map();
+
+function tileUrl(layer, z, x, y) {
+  if (appMode === 'hub') return `/api/tiles/${layer}/${z}/${x}/${y}`;
+  const tmpl = TILE_LAYERS[layer]?.url?.(z);
+  return tmpl ? tmpl.replace('{z}',z).replace('{x}',x).replace('{y}',y) : null;
+}
+
+function getTile(layer, z, x, y) {
+  const key = `${layer}/${z}/${x}/${y}`;
+  const hit = tileCache.get(key);
+  if (hit) return hit === 'failed' ? null : (hit.complete ? hit : null);
+  const url = tileUrl(layer, z, x, y);
+  if (!url) return null;
+  const img = new Image();
+  img.crossOrigin = 'anonymous';
+  img.onload = () => scheduleMapDraw();
+  img.onerror = () => tileCache.set(key, 'failed');
+  img.src = url;
+  tileCache.set(key, img);
+  if (tileCache.size > 400) tileCache.delete(tileCache.keys().next().value);
+  return null;
+}
+
+let mapDrawPending = false;
+function scheduleMapDraw() {
+  if (mapDrawPending) return;
+  mapDrawPending = true;
+  requestAnimationFrame(() => { mapDrawPending = false; drawMap(); });
+}
+
+function setTileLayer(l) {
+  tileLayer = l;
+  localStorage.setItem('mavguard.tileLayer', l);
+  document.querySelectorAll('.layer-btn').forEach(b =>
+    b.classList.toggle('active', b.dataset.layer === l));
+  drawMap();
+}
+
+function lonToWorldX(lon, z) { return ((lon + 180) / 360) * TILE_SIZE * Math.pow(2, z); }
+function latToWorldY(lat, z) {
+  const r = Math.PI / 180 * lat;
+  return (1 - Math.log(Math.tan(r) + 1 / Math.cos(r)) / Math.PI) / 2 * TILE_SIZE * Math.pow(2, z);
+}
+
+function drawMap() {
+  const rect = mapCanvas.parentElement.getBoundingClientRect();
+  const w = rect.width, h = rect.height;
+  if (w < 1 || h < 1) return;
+  mapCanvas.width = w; mapCanvas.height = h;
+  const ctx = mapCtx;
+
+  // Center on vehicle if we have position
+  if ((state.lat !== 0 || state.lon !== 0) && !mapDrag) {
+    mapCenter = {lat: state.lat, lon: state.lon};
+  }
+  if (!mapCenter) {
+    ctx.fillStyle = '#0d1117';
+    ctx.fillRect(0, 0, w, h);
+    ctx.fillStyle = '#64748b';
+    ctx.font = '14px system-ui';
+    ctx.textAlign = 'center';
+    ctx.fillText('Waiting for position…', w/2, h/2);
+    return;
+  }
+
+  const z = mapZoom;
+  const cx = lonToWorldX(mapCenter.lon, z);
+  const cy = latToWorldY(mapCenter.lat, z);
+  const ox = cx - w / 2, oy = cy - h / 2;
+
+  // Grid background
+  ctx.fillStyle = '#0d1117';
+  ctx.fillRect(0, 0, w, h);
+  ctx.strokeStyle = '#1e293b';
+  ctx.lineWidth = 0.5;
+  const gs = 50;
+  for (let gx = -ox % gs; gx < w; gx += gs) { ctx.beginPath(); ctx.moveTo(gx,0); ctx.lineTo(gx,h); ctx.stroke(); }
+  for (let gy = -oy % gs; gy < h; gy += gs) { ctx.beginPath(); ctx.moveTo(0,gy); ctx.lineTo(w,gy); ctx.stroke(); }
+
+  // Tiles
+  const layer = TILE_LAYERS[tileLayer];
+  if (layer.url) {
+    const tz = Math.max(0, Math.min(layer.max, Math.round(z)));
+    const scale = Math.pow(2, z - tz);
+    const sz = TILE_SIZE * scale;
+    const wx0 = ox / scale, wy0 = oy / scale;
+    const x0 = Math.floor(wx0 / TILE_SIZE), y0 = Math.floor(wy0 / TILE_SIZE);
+    const x1 = Math.floor((wx0 + w / scale) / TILE_SIZE);
+    const y1 = Math.floor((wy0 + h / scale) / TILE_SIZE);
+    const n = Math.pow(2, tz);
+    for (let ty = y0; ty <= y1; ty++) {
+      if (ty < 0 || ty >= n) continue;
+      for (let tx = x0; tx <= x1; tx++) {
+        const wrapped = ((tx % n) + n) % n;
+        const img = getTile(tileLayer, tz, wrapped, ty);
+        if (img) {
+          const px = tx * sz - ox * scale / scale + (tx - x0) * 0;
+          ctx.drawImage(img, tx * TILE_SIZE * scale - ox, ty * TILE_SIZE * scale - oy, sz + 1, sz + 1);
+        }
+      }
+    }
+  }
+
+  // Trail
+  if (trail.length > 1) {
+    ctx.beginPath();
+    ctx.strokeStyle = 'rgba(59,130,246,0.6)';
+    ctx.lineWidth = 2;
+    trail.forEach((p, i) => {
+      const px = lonToWorldX(p.lon, z) - ox;
+      const py = latToWorldY(p.lat, z) - oy;
+      if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+    });
+    ctx.stroke();
+  }
+
+  // Vehicle triangle
+  if (state.lat !== 0 || state.lon !== 0) {
+    const vx = lonToWorldX(state.lon, z) - ox;
+    const vy = latToWorldY(state.lat, z) - oy;
+    ctx.save();
+    ctx.translate(vx, vy);
+    ctx.rotate(state.heading * Math.PI / 180);
+    ctx.beginPath();
+    ctx.moveTo(0, -14);
+    ctx.lineTo(-8, 10);
+    ctx.lineTo(0, 6);
+    ctx.lineTo(8, 10);
+    ctx.closePath();
+    ctx.fillStyle = state.armed ? 'rgba(239,68,68,0.9)' : 'rgba(34,197,94,0.9)';
+    ctx.fill();
+    ctx.strokeStyle = '#fff';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // Scale bar
+  const metersPerPx = 156543.03 * Math.cos(mapCenter.lat * Math.PI / 180) / Math.pow(2, z);
+  let scaleM = 100;
+  if (metersPerPx * 150 > 500) scaleM = 500;
+  if (metersPerPx * 150 > 2000) scaleM = 2000;
+  if (metersPerPx * 150 < 50) scaleM = 50;
+  const scalePx = scaleM / metersPerPx;
+  ctx.fillStyle = 'rgba(17,24,39,0.8)';
+  ctx.fillRect(w - scalePx - 20, h - 30, scalePx + 10, 20);
+  ctx.strokeStyle = '#e2e8f0';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(w - scalePx - 15, h - 15);
+  ctx.lineTo(w - 15, h - 15);
+  ctx.stroke();
+  ctx.fillStyle = '#e2e8f0';
+  ctx.font = '10px system-ui';
+  ctx.textAlign = 'center';
+  ctx.fillText(scaleM >= 1000 ? (scaleM/1000)+'km' : scaleM+'m', w - scalePx/2 - 15, h - 18);
+}
+
+// Map interaction: touch pan & zoom
+let mapDrag = false, dragStart = null, dragCenter = null;
+
+mapCanvas.addEventListener('pointerdown', e => {
+  mapDrag = true;
+  dragStart = {x: e.clientX, y: e.clientY};
+  dragCenter = mapCenter ? {...mapCenter} : null;
+  mapCanvas.setPointerCapture(e.pointerId);
+});
+
+mapCanvas.addEventListener('pointermove', e => {
+  if (!mapDrag || !dragCenter) return;
+  const dx = e.clientX - dragStart.x;
+  const dy = e.clientY - dragStart.y;
+  const z = mapZoom;
+  const metersPerPx = 156543.03 * Math.cos(dragCenter.lat * Math.PI / 180) / Math.pow(2, z);
+  mapCenter = {
+    lat: dragCenter.lat + dy * metersPerPx / 111320,
+    lon: dragCenter.lon - dx * metersPerPx / (111320 * Math.cos(dragCenter.lat * Math.PI / 180)),
+  };
+  drawMap();
+});
+
+mapCanvas.addEventListener('pointerup', () => { mapDrag = false; });
+mapCanvas.addEventListener('pointercancel', () => { mapDrag = false; });
+
+mapCanvas.addEventListener('wheel', e => {
+  e.preventDefault();
+  mapZoom = Math.max(2, Math.min(20, mapZoom + (e.deltaY > 0 ? -0.5 : 0.5)));
+  drawMap();
+}, {passive: false});
+
+// ══════════════════════════════════════════════════════════════════
+// Gamepad API
+// ══════════════════════════════════════════════════════════════════
+//
+// Steam Deck standard mapping (XInput):
+//   Axes: 0=LS-X, 1=LS-Y, 2=RS-X, 3=RS-Y
+//   Buttons: 0=A, 1=B, 2=X, 3=Y, 4=LB, 5=RB, 6=LT, 7=RT,
+//            8=Back/Select, 9=Start, 10=LS-click, 11=RS-click,
+//            12=D-Up, 13=D-Down, 14=D-Left, 15=D-Right
+
+let gamepad = null;
+let gpPrev = {};  // previous button states for edge detection
+let gpArmHolding = false, gpArmStart = 0;
+
+window.addEventListener('gamepadconnected', e => {
+  gamepad = e.gamepad;
+  document.getElementById('gp-status').textContent = 'Gamepad OK';
+  document.getElementById('gp-status').style.color = 'var(--green)';
+  toast('Gamepad connected', 'ok');
+});
+
+window.addEventListener('gamepaddisconnected', () => {
+  gamepad = null;
+  document.getElementById('gp-status').textContent = 'No gamepad';
+  document.getElementById('gp-status').style.color = 'var(--text3)';
+  gpArmHolding = false;
+});
+
+function gpPressed(gp, idx) { return gp.buttons[idx]?.pressed; }
+function gpJustPressed(gp, idx) { return gpPressed(gp, idx) && !gpPrev[idx]; }
+function gpJustReleased(gp, idx) { return !gpPressed(gp, idx) && gpPrev[idx]; }
+
+function pollGamepad() {
+  const gps = navigator.getGamepads?.();
+  if (!gps) return;
+  const gp = gps[0] || gps[1] || gps[2] || gps[3];
+  if (!gp) return;
+
+  // Left stick → pan map
+  const lx = gp.axes[0], ly = gp.axes[1];
+  const deadzone = 0.15;
+  if (Math.abs(lx) > deadzone || Math.abs(ly) > deadzone) {
+    if (mapCenter) {
+      const panSpeed = 3;
+      const metersPerPx = 156543.03 * Math.cos(mapCenter.lat * Math.PI / 180) / Math.pow(2, mapZoom);
+      mapCenter = {
+        lat: mapCenter.lat - ly * panSpeed * metersPerPx / 111320,
+        lon: mapCenter.lon + lx * panSpeed * metersPerPx / (111320 * Math.cos(mapCenter.lat * Math.PI / 180)),
+      };
+      mapDrag = true; // prevent auto-center
+      scheduleMapDraw();
+    }
+  }
+
+  // D-pad up/down → zoom
+  if (gpJustPressed(gp, 12)) { mapZoom = Math.min(20, mapZoom + 1); scheduleMapDraw(); }
+  if (gpJustPressed(gp, 13)) { mapZoom = Math.max(2, mapZoom - 1); scheduleMapDraw(); }
+
+  // D-pad left/right → cycle devices
+  if (gpJustPressed(gp, 14) || gpJustPressed(gp, 15)) {
+    if (roster.length > 1) {
+      const dir = gpJustPressed(gp, 15) ? 1 : -1;
+      const curIdx = roster.findIndex(d => d.id === selectedDevice);
+      const next = (curIdx + dir + roster.length) % roster.length;
+      selectDevice(roster[next].id);
+    }
+  }
+
+  // A → claim / release toggle
+  if (gpJustPressed(gp, 0)) {
+    if (iOwnVehicle()) sendCtrl('release');
+    else if (connected && myRole === 'pilot') sendCtrl('claim');
+  }
+
+  // B → recenter map on vehicle
+  if (gpJustPressed(gp, 1)) {
+    mapDrag = false;
+    if (state.lat !== 0 || state.lon !== 0) {
+      mapCenter = {lat: state.lat, lon: state.lon};
+      scheduleMapDraw();
+      toast('Recentered on vehicle');
+    }
+  }
+
+  // X → cycle mode (loiter → poshold → alt_hold → stabilize)
+  if (gpJustPressed(gp, 2) && iOwnVehicle()) {
+    const cycle = [5, 16, 2, 0];
+    const cur = Object.entries(COPTER_MODES).find(([k,v]) => v === state.flight_mode);
+    const curNum = cur ? parseInt(cur[0]) : -1;
+    const idx = cycle.indexOf(curNum);
+    const next = cycle[(idx + 1) % cycle.length];
+    setMode(next);
+  }
+
+  // Y → RTL
+  if (gpJustPressed(gp, 3) && iOwnVehicle()) {
+    setMode(6);
+  }
+
+  // LB → Land
+  if (gpJustPressed(gp, 4) && iOwnVehicle()) {
+    setMode(9);
+  }
+
+  // RB → Takeoff
+  if (gpJustPressed(gp, 5) && iOwnVehicle()) {
+    doTakeoff();
+  }
+
+  // LT + RT held together → arm/disarm (hold for ARM_HOLD_MS)
+  const lt = gpPressed(gp, 6), rt = gpPressed(gp, 7);
+  if (lt && rt && iOwnVehicle()) {
+    if (!gpArmHolding) {
+      gpArmHolding = true;
+      gpArmStart = Date.now();
+      document.getElementById('arm-label').textContent = 'KEEP HOLDING…';
+    }
+    const elapsed = Date.now() - gpArmStart;
+    document.getElementById('arm-fill').style.width = Math.min(100, elapsed / ARM_HOLD_MS * 100) + '%';
+    if (elapsed >= ARM_HOLD_MS) {
+      gpArmHolding = false;
+      document.getElementById('arm-fill').style.width = '100%';
+      setTimeout(() => { document.getElementById('arm-fill').style.width = '0%'; }, 250);
+      const arming = !state.armed;
+      showAck(arming ? 'ARM' : 'DISARM', 'pending');
+      sendCommandLong(CMD_COMPONENT_ARM_DISARM, [arming ? 1 : 0, 0, 0, 0, 0, 0, 0]);
+      updateDeck();
+    }
+  } else if (gpArmHolding) {
+    gpArmHolding = false;
+    document.getElementById('arm-fill').style.width = '0%';
+    updateDeck();
+  }
+
+  // Start → toggle connection (in direct mode)
+  if (gpJustPressed(gp, 9) && appMode === 'direct') {
+    if (connected) disconnect(); else connectDirect();
+  }
+
+  // Save button states for edge detection
+  for (let i = 0; i < gp.buttons.length; i++) gpPrev[i] = gp.buttons[i]?.pressed;
+
+  requestAnimationFrame(pollGamepad);
+}
+
+requestAnimationFrame(pollGamepad);
+
+// ══════════════════════════════════════════════════════════════════
+// Utilities
+// ══════════════════════════════════════════════════════════════════
+
+function esc(s) { const d = document.createElement('div'); d.textContent = s; return d.innerHTML; }
+
+// Init
+setTileLayer(tileLayer);
+detectMode();
+</script>
+</body>
+</html>

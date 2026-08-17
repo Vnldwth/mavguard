@@ -56,7 +56,7 @@ def keys(tmp_path_factory):
 def token(keys, *, groups=None, aud=CLIENT_ID, iss=ISSUER, exp_delta=3600, **extra):
     claims = {"sub": "u1", "iss": iss, "aud": aud,
               "exp": int(time.time()) + exp_delta,
-              "preferred_username": "evan", **extra}
+              "preferred_username": "testuser", **extra}
     if groups is not None:
         claims["groups"] = groups
     return pyjwt.encode(claims, keys["priv"], algorithm="RS256")
@@ -78,7 +78,7 @@ class TestDiscovery:
 
     def test_does_not_assume_keycloak_layout(self):
         """The shipped bug: `{issuer}/protocol/openid-connect/certs` was
-        hardcoded. Authentik serves `{issuer}jwks/`, so no token ever
+        hardcoded. The IdP serves `{issuer}jwks/`, so no token ever
         validated and every operator fell back to observer."""
         doc = json.dumps({"jwks_uri": f"{ISSUER}/jwks/"}).encode()
         with patch("urllib.request.urlopen", return_value=_fake_urlopen(doc)):
@@ -196,7 +196,7 @@ class TestGroupsClaimShapes:
     @pytest.mark.asyncio
     async def test_missing_groups_claim_is_observer(self, sec, keys):
         """What happens when the provider has no groups mapping at all — the
-        exact state Authentik was in before this work."""
+        exact state the IdP was in before this work."""
         await sec.authenticate("c1", {"token": token(keys)})
         assert sec.get_role_for_client("c1") == Role.OBSERVER
 
@@ -334,8 +334,8 @@ class TestHubAuthInfo:
 
 class TestIssuerExactness:
     """The `iss` claim must match byte for byte. Normalising it locally —
-    rstrip("/"), say — rejects every genuine Authentik token, because
-    Authentik's issuer ends in a slash and its tokens say so."""
+    rstrip("/"), say — rejects every genuine IdP token, because
+    the IdP's issuer ends in a slash and its tokens say so."""
 
     def test_configured_issuer_is_not_normalised(self, keys):
         sec = OidcSecurity(issuer=ISSUER + "/", audience=CLIENT_ID,

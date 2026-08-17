@@ -204,6 +204,27 @@ class Broker:
             return Role.PAYLOAD_OP
         return self._default_role
 
+    def apply_policy(self, policy: dict) -> None:
+        """Hot-apply per-device policy pushed from the hub.
+
+        Only touches fields the hub is allowed to override; the security
+        tier and OIDC config stay as the broker's own TOML says — the hub
+        holds no signing keys and cannot change who validates tokens.
+        """
+        if "default_role" in policy:
+            role = _ROLE_MAP.get(policy["default_role"])
+            if role is not None:
+                self._default_role = role
+                log.info("Policy: default_role → %s", role.value)
+        if "allowed_pilots" in policy:
+            self._pilot_ids = set(policy["allowed_pilots"])
+            log.info("Policy: allowed_pilots → %s", self._pilot_ids)
+        if "allowed_payload_ops" in policy:
+            self._payload_op_ids = set(policy["allowed_payload_ops"])
+            log.info("Policy: allowed_payload_ops → %s", self._payload_op_ids)
+        for cid, client in self._clients.items():
+            client.role = self._resolve_role(cid)
+
     def inject(self, fc=None, clients=None, control=None) -> None:
         """Supply transports instead of building them from config.
 

@@ -84,7 +84,7 @@ def main() -> None:
         epilog="Examples:\n"
                "  mavguard-router --hub wss://mavguard.example.net "
                "--name 'Field quad' --source serial:/dev/ttyUSB0@57600\n"
-               "  mavguard-router --hub ws://192.0.2.102:5800 "
+               "  mavguard-router --hub ws://10.0.0.1:5800 "
                "--name Bench --source udp:0.0.0.0:14550",
         formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--config", help="TOML config file")

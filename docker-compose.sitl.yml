@@ -42,7 +42,7 @@ services:
       VEHICLE: ArduCopter
       MODEL: quad
       INSTANCE: "0"
-      LAT: "33.4445"          # San Clemente, matching the built-in sim
+      LAT: "33.4445"          # Default sim location, matching the built-in sim
       LON: "-117.5843"
       ALT: "30"
       DIR: "0"

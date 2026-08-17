@@ -37,16 +37,16 @@ mode = "open"
 disconnect_timeout_s = 5.0
 request_timeout_s = 30.0
 
-# Authentik decides who may command this vehicle. The broker verifies the JWT
-# signature itself against the provider's JWKS, so nothing between the operator
-# and the aircraft — including a mavguard hub — can assert a role.
+# The identity provider decides who may command this vehicle. The broker verifies
+# the JWT signature itself against the provider's JWKS, so nothing between the
+# operator and the aircraft — including a mavguard hub — can assert a role.
 [security]
 tier = "oidc"
 
 [security.oidc]
 issuer = "https://auth.example.com/application/o/mavguard/"
 # `aud` carries the client_id; audience defaults to client_id when omitted.
-client_id = "25fQzlYswB0Ch3LwtWSLcmYW4EpT1ZZwXTOPofoy"
+client_id = "your-oidc-client-id"
 scopes = ["openid", "profile", "email", "groups"]
 pilot_groups = ["mavguard-pilots"]
 payload_op_groups = ["mavguard-payload-ops"]
@@ -70,7 +70,7 @@ auto_start = true
 allow_remote_control = true
 bind = "127.0.0.1"
 port = 5762
-lat = 33.4445   # Richard T. Steed Memorial Park, San Clemente CA
+lat = 33.4445   # Default simulation location
 lon = -117.5843
 alt = 50.0
 pattern = "circle"

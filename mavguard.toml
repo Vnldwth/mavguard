@@ -38,7 +38,7 @@ port = 5780
 
 [security]
 tier = "minimal"
-# tier = "oidc"    # Authentik OIDC (requires pip install 'mavguard[oidc]')
+# tier = "oidc"    # OIDC auth (requires pip install 'mavguard[oidc]')
 
 [security.token]
 tokens_file = "/etc/mavguard/tokens.json"
@@ -48,7 +48,7 @@ issuer = "https://auth.example.com/application/o/mavguard/"
 audience = "mavguard"
 pilot_groups = ["mavguard-pilots"]
 payload_op_groups = ["mavguard-payload-ops"]
-# public_key_file = "/etc/mavguard/authentik.pem"   # offline mode
+# public_key_file = "/etc/mavguard/idp.pem"   # offline mode
 jwks_cache_ttl = 3600
 
 [notifications]
@@ -66,7 +66,7 @@ payload_ops = []              # client_ids granted payload-op role on connect
 
 [tak]
 enabled = false
-server_host = "192.0.2.103"   # TAK Server
+server_host = "10.0.0.50"   # TAK Server
 server_port = 8089
 protocol = "tcp"                # tcp or udp
 callsign = "MAVGUARD-1"

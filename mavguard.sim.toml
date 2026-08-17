@@ -45,7 +45,7 @@ tier = "minimal"
 
 [protocol]
 # Pilot by default so the Simulator panel is usable straight away. Under
-# OIDC this is overridden per-user by Authentik group membership.
+# OIDC this is overridden per-user by IdP group membership.
 default_role = "pilot"
 payload_bypass_ownership = true
 
@@ -63,7 +63,7 @@ allow_remote_control = true
 # service other hosts should dial directly.
 bind = "127.0.0.1"
 port = 5762
-lat = 33.4445   # Richard T. Steed Memorial Park, San Clemente CA
+lat = 33.4445   # Default simulation location
 lon = -117.5843
 alt = 50.0
 pattern = "circle"   # hover | circle | survey | figure8
