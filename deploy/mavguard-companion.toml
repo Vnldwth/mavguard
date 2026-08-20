@@ -1,0 +1,77 @@
+# Broker config for a real companion computer, run via Docker instead of
+# deploy.sh's native install.
+#
+# deploy.sh is still the preferred path (see docs/PLATFORMS.md) — a
+# companion computer generally shouldn't run a container runtime, and
+# native install has less overhead and simpler serial access. Use this
+# config instead when the target's system Python is too old for mavguard
+# (older Jetsons on JetPack 4.x top out at Python 3.6; mavguard needs
+# 3.10+). The Dockerfile's python:3.12-slim base is unaffected by the
+# host's Python version and is published multi-arch (amd64 + arm64), so
+# this runs unmodified on any arm64 board — Jetson, Raspberry Pi, etc.
+#
+# Differs from deploy/mavguard.toml (the demo/dev template) only in [fc]:
+# a real serial link instead of the built-in simulator, and [sim] off.
+
+[mavguard]
+system_id = 1
+component_id = 191
+
+[fc]
+transport = "serial"
+port = "/dev/ttyTHS2"   # adjust: /dev/ttyUSB0, /dev/ttyACM0, /dev/ttyTHS*, etc.
+baud = 921600           # match SERIAL_BAUD on the flight controller's companion port
+
+[clients]
+transports = ["tcp", "udp", "websocket"]
+
+[clients.tcp]
+bind = "0.0.0.0"
+port = 5760
+
+[clients.udp]
+bind = "0.0.0.0"
+port = 14550
+
+[clients.websocket]
+bind = "0.0.0.0"
+port = 5780
+
+[control]
+bind = "0.0.0.0"
+port = 5790
+
+[ownership]
+mode = "open"
+disconnect_timeout_s = 5.0
+request_timeout_s = 30.0
+
+# The identity provider decides who may command this vehicle. The broker verifies
+# the JWT signature itself against the provider's JWKS, so nothing between the
+# operator and the aircraft — including a mavguard hub — can assert a role.
+[security]
+tier = "oidc"
+
+[security.oidc]
+issuer = "https://auth.example.com/application/o/mavguard/"
+# `aud` carries the client_id; audience defaults to client_id when omitted.
+client_id = "your-oidc-client-id"
+scopes = ["openid", "profile", "email", "groups"]
+pilot_groups = ["mavguard-pilots"]
+payload_op_groups = ["mavguard-payload-ops"]
+groups_claim = "groups"
+jwks_cache_ttl = 3600
+
+[protocol]
+# Anyone who authenticates but holds neither role gets telemetry only.
+# Un-authenticated clients never get past this either.
+default_role = "observer"
+payload_bypass_ownership = true
+
+[notifications]
+statustext = true
+statustext_severity = 4
+control_status_hz = 1.0
+
+[sim]
+enabled = false

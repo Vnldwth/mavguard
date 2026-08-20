@@ -100,7 +100,9 @@ docker compose up -d --build    # hub + broker
 ./deploy.sh user@companion --router --broker-config deploy/router-broker.toml
 ```
 
-**Configuration:** see `mavguard.toml` (broker), `hub.toml` (hub), `deploy/router.toml` (router). All are annotated.
+Needs Python 3.10+ on the target. Older Jetsons (Nano/TX1/TX2/Xavier on JetPack 4.x) are capped at Python 3.6 and can't run this natively — no workaround, it's the last OS NVIDIA ever shipped for those chips. For those, run the broker in Docker instead: `mavguard-docker.service` + `deploy/mavguard-companion.toml`, same auto-start/restart behavior, unaffected by the host's Python version. See [`docs/PLATFORMS.md`](docs/PLATFORMS.md) for the decision tree, setup steps, and a multi-arch build method for fleets spanning both cases. Validated end-to-end on a Jetson TX2.
+
+**Configuration:** see `mavguard.toml` (broker), `hub.toml` (hub), `deploy/router.toml` (router), `deploy/mavguard-companion.toml` (broker via Docker, real serial FC). All are annotated.
 
 ## Gamepad controls (Steam Deck / XInput)
 
@@ -121,6 +123,7 @@ docker compose up -d --build    # hub + broker
 - [`docs/CONNECTIONS.md`](docs/CONNECTIONS.md) — direct vs hub mode, connection lifecycle
 - [`docs/VIDEO.md`](docs/VIDEO.md) — video architecture, encoding contract, camera config
 - [`docs/SIMULATION.md`](docs/SIMULATION.md) — built-in sim and ArduPilot SITL guide
+- [`docs/PLATFORMS.md`](docs/PLATFORMS.md) — native vs. Docker deployment, the Python-version platform ceiling on older Jetsons, multi-arch build for fleets
 - [`ARDUPILOT_INTEGRATION.md`](ARDUPILOT_INTEGRATION.md) — stream requests, dialect handling
 
 ## License

@@ -1,9 +1,12 @@
 # Mavguard — broker and hub in one image; the command picks which.
 #
 # This is for server-side deployments (a hub, or a broker fronting SITL or the
-# built-in simulator). For a real aircraft, install natively with deploy.sh
-# instead: a companion computer needs raw serial access and shouldn't be
-# running a container runtime.
+# built-in simulator). For a real aircraft, prefer installing natively with
+# deploy.sh instead: a companion computer generally shouldn't run a container
+# runtime, and native install has less overhead and simpler serial access.
+# Use this image on a companion computer only when the host's system Python
+# is too old for mavguard (needs 3.10+; older Jetsons on JetPack 4.x top out
+# at 3.6) — see docs/PLATFORMS.md and mavguard-docker.service for that path.
 
 FROM python:3.12-slim AS build
 
@@ -33,11 +36,13 @@ RUN WHEEL="$(ls /tmp/mavguard-*.whl)" \
  && pip install --no-cache-dir "${WHEEL}[all]" \
  && rm -f /tmp/*.whl
 
-# Run unprivileged. The hub writes its registry and logs to /var/lib, so that
-# is the one path this user must own.
+# Run unprivileged. The hub writes its registry and logs to /var/lib/mavguard-hub;
+# the broker writes its audit log to /var/lib/mavguard (same name the native
+# mavguard.service unit's StateDirectory= expects) — both need to exist and
+# be owned by this user, whichever command actually runs.
 RUN useradd --system --create-home --home-dir /home/mavguard mavguard \
- && mkdir -p /var/lib/mavguard-hub \
- && chown -R mavguard:mavguard /var/lib/mavguard-hub
+ && mkdir -p /var/lib/mavguard-hub /var/lib/mavguard \
+ && chown -R mavguard:mavguard /var/lib/mavguard-hub /var/lib/mavguard
 USER mavguard
 
 EXPOSE 5760 5780 5790 5800

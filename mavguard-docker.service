@@ -1,0 +1,66 @@
+# Systemd wrapper for running the mavguard broker via Docker on a companion
+# computer whose system Python is too old for a native deploy.sh install
+# (see docs/PLATFORMS.md). Gives the same auto-start-on-boot / restart-on-
+# failure behavior as the native mavguard.service, just fronting a container
+# instead of a bare process.
+#
+# Install:
+#   sudo cp deploy/mavguard-companion.toml /etc/mavguard/mavguard.toml
+#   # edit [fc] in that file for the real serial device + baud first
+#   sudo cp mavguard-docker.service /etc/systemd/system/mavguard.service
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now mavguard
+#
+# Requires the mavguard:latest image already built or pulled on this host
+# (docker build -t mavguard:latest . from the repo, or docker pull from a
+# registry — see docs/PLATFORMS.md for the multi-arch build/push method).
+
+[Unit]
+Description=Mavguard MAVLink Authority Broker (Docker)
+Documentation=file:/opt/mavguard/README.md
+After=network-online.target docker.service
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+Type=simple
+# --rm: don't leave a stopped container behind for the next start to trip over.
+# --device: the real flight-controller serial link; must match [fc].port in
+#   the mounted config. A device that doesn't exist yet fails docker run
+#   outright (unlike native deploy.sh's group-based access) — Restart=always
+#   just keeps retrying, which is fine while wiring is still in progress.
+# --group-add: --device grants cgroup-level access to the device node, but
+#   NOT unix permission to open() it — the container's user still needs
+#   group membership matching the host device's owning group (typically
+#   `dialout`, serial ports are root:dialout 660 on Debian-family hosts).
+#   Must be the NUMERIC gid: a name here resolves against the container's
+#   own /etc/group, not the host's, and the two rarely match. Find the
+#   host's real gid with `getent group dialout` before deploying — 20 is
+#   the common Debian/Ubuntu default but isn't guaranteed on every distro.
+# Network is left on the default bridge, not --network host: the broker's
+# ports are explicitly published below, and staying off the host network
+# keeps this container from seeing (or fighting over) the host's own
+# services on 5760/5780/5790/5800.
+# mavguard-state is a named volume, not a host bind-mount: the container's
+# mavguard user gets an auto-assigned uid at image build time, and a bind
+# mount would need the host-side directory to match that uid exactly. A
+# named volume sidesteps that — it inherits the ownership set by the
+# Dockerfile's chown step the first time it's populated.
+ExecStartPre=-/usr/bin/docker rm -f mavguard-broker
+ExecStart=/usr/bin/docker run --rm --name mavguard-broker \
+    --device=/dev/ttyTHS2 \
+    --group-add 20 \
+    -v /etc/mavguard/mavguard.toml:/etc/mavguard/mavguard.toml:ro \
+    -v mavguard-state:/var/lib/mavguard \
+    -p 5760:5760 -p 5780:5780 -p 5790:5790 -p 14550:14550/udp \
+    mavguard:latest \
+    mavguard --config /etc/mavguard/mavguard.toml
+ExecStop=/usr/bin/docker stop mavguard-broker
+Restart=always
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=mavguard
+
+[Install]
+WantedBy=multi-user.target
