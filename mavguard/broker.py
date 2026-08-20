@@ -175,7 +175,7 @@ class Broker:
                 transports.append(WebSocketClientTransport(
                     clients.websocket.bind, clients.websocket.port,
                     auth_info=self.auth_info(),
-                    sim=config.is_sim))
+                    sim=self._config.is_sim))
         return transports
 
     def auth_info(self) -> dict:
