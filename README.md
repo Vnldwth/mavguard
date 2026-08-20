@@ -126,6 +126,6 @@ Needs Python 3.10+ on the target. Older Jetsons (Nano/TX1/TX2/Xavier on JetPack 
 - [`docs/PLATFORMS.md`](docs/PLATFORMS.md) — native vs. Docker deployment, the Python-version platform ceiling on older Jetsons, multi-arch build for fleets
 - [`ARDUPILOT_INTEGRATION.md`](ARDUPILOT_INTEGRATION.md) — stream requests, dialect handling
 
-## License
+## License 
 
 MIT
