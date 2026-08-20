@@ -40,6 +40,8 @@ services:
       broker:
         condition: service_healthy
     command: ["mavguard-hub", "--config", "/etc/mavguard/hub.toml"]
+    environment:
+      - INFLUXDB_TOKEN=${INFLUXDB_TOKEN}
     volumes:
       - ./deploy/hub.toml:/etc/mavguard/hub.toml:ro
       - hub-state:/var/lib/mavguard-hub    # device roster + flight logs

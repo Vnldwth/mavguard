@@ -218,19 +218,23 @@ class Hub:
         Writes to InfluxDB and tracks flight sessions."""
         tracker = self._flights.for_device(device_id)
         flight_id = tracker.current_flight_id
+        session = self._sessions.get(device_id)
+        is_sim = session.sim if session else False
 
         if kind == "snapshot":
             tracker.on_snapshot(state, now)
-            self._influx.write_telemetry(device_id, flight_id, state, now)
+            self._influx.write_telemetry(device_id, flight_id, state, now,
+                                         sim=is_sim)
         else:
             completed = tracker.on_event(kind, data, state, now)
-            self._influx.write_event(device_id, flight_id, kind, data, now)
+            self._influx.write_event(device_id, flight_id, kind, data, now,
+                                     sim=is_sim)
             if kind == "armed":
                 flight_id = tracker.current_flight_id
             if completed:
                 self._influx.write_event(
                     device_id, completed.id, "flight_complete",
-                    completed.to_dict(), now)
+                    completed.to_dict(), now, sim=is_sim)
 
     async def _ensure_session(self, device_id: str) -> DeviceSession | None:
         device = self._registry.get(device_id)
@@ -810,6 +814,7 @@ class Hub:
                                on_change=self._broadcast_status_for,
                                on_telemetry=self._on_telemetry)
         session.has_authority = has_authority
+        session.sim = bool(reg.get("sim", False))
         self._sessions[device.id] = session
         await session.start()
         if not has_authority:

@@ -67,6 +67,7 @@ class RouterConfig:
     log_dir: str = "/var/lib/mavguard-router/logs"
     log_enabled: bool = True
     log_snapshot_interval_s: float = 5.0
+    sim: bool = False
     extra: dict = field(default_factory=dict)
 
 
@@ -261,6 +262,7 @@ class Router:
                         "agent_id": self._config.agent_id,
                         "source": self._source.describe() if self._source else "",
                         "notes": self._config.notes,
+                        "sim": self._config.sim,
                         "capabilities": (["authority"] if self._broker
                                          else []) + (["video"] if self._cameras
                                                      else []),

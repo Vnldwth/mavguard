@@ -26,11 +26,13 @@ except ImportError:
 
 
 class WebSocketClientTransport(ClientTransport):
-    def __init__(self, bind: str, port: int, auth_info: dict | None = None):
+    def __init__(self, bind: str, port: int, auth_info: dict | None = None,
+                 sim: bool = False):
         if not HAS_AIOHTTP:
             raise RuntimeError("aiohttp required for WebSocket transport: pip install 'mavguard[websocket]'")
         self._bind = bind
         self._port = port
+        self._sim = sim
         # What the UI needs to start a login, or None when this broker doesn't
         # require one (offline/field use).
         self._auth_info = auth_info or {"required": False}
@@ -85,7 +87,9 @@ class WebSocketClientTransport(ClientTransport):
         The auth block tells the UI whether to log in and where. It carries
         no secret — the client_id is public by design in a PKCE flow.
         """
-        return web.json_response({"mode": "direct", "auth": self._auth_info})
+        return web.json_response({
+            "mode": "direct", "auth": self._auth_info, "sim": self._sim,
+        })
 
     async def _handle_ws(self, request: web.Request) -> web.WebSocketResponse:
         ws = web.WebSocketResponse()

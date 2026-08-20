@@ -178,6 +178,7 @@ class MavguardConfig:
     roles: RoleMappingConfig = field(default_factory=RoleMappingConfig)
     tak: TakConfig = field(default_factory=TakConfig)
     sim: SimConfig = field(default_factory=SimConfig)
+    is_sim: bool = False
     log: BrokerLogConfig = field(default_factory=BrokerLogConfig)
 
 
@@ -261,5 +262,6 @@ def load_config(path: Path) -> MavguardConfig:
         roles=roles,
         tak=tak,
         sim=sim,
+        is_sim=top.get("is_sim", False),
         log=broker_log,
     )

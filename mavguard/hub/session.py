@@ -17,6 +17,8 @@ import time
 from enum import Enum
 from typing import Awaitable, Callable
 
+from aiohttp import ClientSession, ClientTimeout
+
 from mavguard.hub.logstore import DeviceLog
 from mavguard.hub.registry import Device
 from mavguard.hub.telemetry import TelemetryDecoder
@@ -76,6 +78,7 @@ class DeviceSession:
         self.last_vehicle_rx: float | None = None
 
         self.decoder = TelemetryDecoder()
+        self.sim: bool = False
 
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
@@ -110,6 +113,18 @@ class DeviceSession:
             self._log.write_event("link_down", {"reason": "session stopped"})
         self._set_state(LinkState.IDLE)
         self._log.close()
+
+    async def _probe_sim(self) -> None:
+        """Ask the broker whether it's running a simulator."""
+        url = f"http://{self.device.host}:{self.device.ws_port}/api/mode"
+        try:
+            async with ClientSession(timeout=ClientTimeout(total=3)) as http:
+                async with http.get(url) as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
+                        self.sim = bool(data.get("sim", False))
+        except Exception:  # noqa: BLE001
+            pass
 
     async def _close_link(self) -> None:
         if self._writer:
@@ -152,10 +167,13 @@ class DeviceSession:
             self.connected_since = time.time()
             self.last_error = ""
             self._set_state(LinkState.CONNECTED)
+            if self.reconnects == 0:
+                await self._probe_sim()
             self._log.write_event("link_up", {"endpoint": self.device.endpoint(),
-                                              "reconnect": self.reconnects})
-            log.info("Session %s connected to %s", self.device.id,
-                     self.device.endpoint())
+                                              "reconnect": self.reconnects,
+                                              "sim": self.sim})
+            log.info("Session %s connected to %s (sim=%s)", self.device.id,
+                     self.device.endpoint(), self.sim)
 
             try:
                 await self._read_loop()
@@ -263,6 +281,7 @@ class DeviceSession:
         telemetry_ok = silent is not None and silent < VEHICLE_SILENT_AFTER_S
         return {
             "device_id": self.device.id,
+            "sim": self.sim,
             "telemetry_ok": telemetry_ok,
             "vehicle_silent_s": round(silent, 1) if silent is not None else None,
             "name": self.device.name,

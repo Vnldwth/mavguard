@@ -174,7 +174,8 @@ class Broker:
                     raise RuntimeError("aiohttp required for WebSocket: pip install 'mavguard[websocket]'")
                 transports.append(WebSocketClientTransport(
                     clients.websocket.bind, clients.websocket.port,
-                    auth_info=self.auth_info()))
+                    auth_info=self.auth_info(),
+                    sim=config.is_sim))
         return transports
 
     def auth_info(self) -> dict:

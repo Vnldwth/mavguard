@@ -116,6 +116,8 @@ def main() -> None:
                         "For offline field use where physical proximity IS "
                         "the authorisation — wrong anywhere a network can "
                         "reach it")
+    p.add_argument("--sim", action="store_true",
+                   help="mark this vehicle as a simulator (SITL, bench, HITL)")
     p.add_argument("--insecure", action="store_true",
                    help="skip TLS verification (self-signed hub)")
     p.add_argument("--log-dir",
@@ -152,6 +154,8 @@ def main() -> None:
         config.broker_config = args.broker_config
     if args.trust_local:
         config.trust_local = True
+    if args.sim:
+        config.sim = True
     if args.insecure:
         config.verify_tls = False
     if args.log_dir:

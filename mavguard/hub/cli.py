@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import os
 import signal
 import sys
 from pathlib import Path
@@ -58,6 +59,8 @@ def load_hub_config(path: Path) -> HubConfig:
         influx_known = set(InfluxConfig.__dataclass_fields__)
         cfg.influxdb = InfluxConfig(**{k: v for k, v in influx_raw.items()
                                        if k in influx_known})
+        if not cfg.influxdb.token:
+            cfg.influxdb.token = os.environ.get("INFLUXDB_TOKEN", "")
     if agents_raw:
         if "tokens" in agents_raw:
             cfg.agent_tokens = list(agents_raw["tokens"])

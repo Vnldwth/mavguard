@@ -72,7 +72,8 @@ class InfluxWriter:
         self._http = None
 
     def write_telemetry(self, device_id: str, flight_id: str | None,
-                        state: dict, ts: float | None = None) -> None:
+                        state: dict, ts: float | None = None,
+                        *, sim: bool = False) -> None:
         """Buffer a telemetry point from a vehicle state summary."""
         if not self._config.enabled:
             return
@@ -81,6 +82,7 @@ class InfluxWriter:
         tags = f"device={_escape_tag(device_id)}"
         if flight_id:
             tags += f",flight={_escape_tag(flight_id)}"
+        tags += f",sim={'true' if sim else 'false'}"
 
         fields = []
         _add_float(fields, "lat", state.get("lat"))
@@ -112,7 +114,8 @@ class InfluxWriter:
 
     def write_event(self, device_id: str, flight_id: str | None,
                     kind: str, data: dict | None = None,
-                    ts: float | None = None) -> None:
+                    ts: float | None = None,
+                    *, sim: bool = False) -> None:
         """Buffer a flight event (arm, disarm, mode change, etc.)."""
         if not self._config.enabled:
             return
@@ -120,6 +123,7 @@ class InfluxWriter:
         tags = f"device={_escape_tag(device_id)}"
         if flight_id:
             tags += f",flight={_escape_tag(flight_id)}"
+        tags += f",sim={'true' if sim else 'false'}"
         tags += f",kind={_escape_tag(kind)}"
 
         fields = [f'event="{_escape_str(kind)}"']
