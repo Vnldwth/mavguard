@@ -2,6 +2,16 @@
 
 Mavguard is currently a transparent proxy — ArduPilot has no awareness of it. These are integration points to revisit once the core broker is proven in the field.
 
+## Field findings: companion serial links (verified on Cube Orange + ArduCopter 4.6.3)
+
+Hard-won facts from bringing up a real broker↔FC serial link (Jetson TX2 ↔ Cube Orange SERIAL4/GPS2 via a MAX3232 RS-232 level shifter):
+
+- **`SERIALn_BAUD` changes only take effect on a full power cycle of the FC** — not on a MAVLink-commanded reboot (`MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN`). The param reads back changed while the wire keeps running at the old rate, which is maximally misleading. Cut power completely and reapply.
+- **USB keeps the FC alive through "power cycles."** A Cube on bench USB never actually loses power when the vehicle supply is pulled — uptime carries straight through, and pending baud changes silently don't apply. Unplug USB too.
+- **RS-232 level shifters cap the usable baud.** MAX3232-class parts are rated 120–250 kbps. At 921600 the link *looks* alive — bytes flow, framing is mostly clean — but ~96% of packets fail CRC from mid-byte bit errors. 57600 and 115200 measured 0.00% frame errors on the same wiring. If a companion link is corrupt with good wiring, check the transceiver's rated speed before anything else.
+- **Diagnose with a raw parser, not `cat`.** `timeout N cat /dev/tty… | wc -c` prints nothing on SIGTERM and reads at a stale termios rate — it reports dead links that are alive. Open the port at an explicit baud with pyserial and count CRC-valid MAVLink messages; kernel per-UART frame-error counters (`/proc/tty/driver/…`) split "wrong baud" from "bad signal."
+- **One serial port, one process.** A leftover MAVProxy (or getty) holding the FC port steals bytes from the broker and drags the termios rate around — symptoms look like RF-grade corruption. Check `fuser /dev/tty…` before debugging anything electrical.
+
 ## System ID rewriting
 
 ArduPilot uses `SYSID_MYGCS` to identify "the" GCS for failsafe purposes. When ownership transfers between clients with different MAVLink system IDs, the FC sees a new sender and may not associate it with the failsafe GCS.

@@ -20,7 +20,11 @@ component_id = 191
 [fc]
 transport = "serial"
 port = "/dev/ttyTHS2"   # adjust: /dev/ttyUSB0, /dev/ttyACM0, /dev/ttyTHS*, etc.
-baud = 921600           # match SERIAL_BAUD on the flight controller's companion port
+# Match SERIALn_BAUD on the flight controller's companion port. If the path
+# includes an RS-232 level shifter (MAX3232 class), stay at or below 115200 —
+# those parts are rated 120-250 kbps, and 921600 passes bytes but corrupts
+# most packets (~96% loss measured) without any obvious error.
+baud = 115200
 
 [clients]
 transports = ["tcp", "udp", "websocket"]
